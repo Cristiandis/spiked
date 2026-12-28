@@ -16,3 +16,7 @@ source-tarball = false
 publish-jobs = ["./appimage"]
 # The AppImage job uploads to the GitHub Release, so it needs contents write.
 github-custom-job-permissions = { "appimage" = { contents = "write" } }
+
+# GitHub retired macos-14; dist 0.32.0 still picks it for Apple Silicon.
+[dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15"
