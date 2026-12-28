@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=spiked-prep
+Comment=Prepare an SD card folder for spiked from a Roblox XAPK
+Exec=spiked-prep
+Icon=spiked-prep
+Terminal=false
+Type=Application
+Categories=Utility;

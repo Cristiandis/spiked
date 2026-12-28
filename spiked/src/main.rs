@@ -1,0 +1,945 @@
+//! Maps and starts libroblox.so behind the Android compatibility layer.
+//! Runtime completion still depends on the client startup callbacks and
+//! graphics, audio, input, and platform service coverage.
+#![no_std]
+#![no_main]
+// The same libc function is declared by several modules, each only for its address or one use.
+#![allow(clashing_extern_declarations)]
+
+mod etc1_sky;
+mod android;
+mod audio;
+mod browser;
+mod overlay;
+mod route;
+mod screen;
+mod servers;
+mod settings;
+mod codemem;
+mod crash;
+mod files;
+mod host;
+mod input;
+mod keyboard;
+mod integrity;
+mod launch;
+mod log;
+mod network;
+mod reply;
+mod newlib;
+mod ramfs;
+mod selftest;
+mod shim;
+mod trace;
+mod vk;
+mod vk_overlay;
+
+use codemem::CodeMapping;
+use compat::{patch, syscall, thread};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use core::fmt::Write;
+use elfload::{Elf, PF_R, PF_X, Region};
+use nxrs::alloc::{format, string::String, vec, vec::Vec};
+use nxrs::applet;
+use nxrs::console::Console;
+use nxrs::fs::{FileSystem, OpenMode};
+use nxrs::hid::TouchScreen;
+use nxrs::pad::Pad;
+use nxrs::time::{self, Clock};
+use nxrs_deko3d::Device;
+
+/// Room for stubs that name missing imports.
+const STUBS: usize = 4096 * shim::STUB;
+const LIB: &[u8] = b"/switch/spiked/libroblox.so";
+
+/// SHA-256 of the only `libroblox.so` this build loads:
+/// 5249f241dcc63dc2ea573355ec3a1526a694a84206d2ab2a39ef489d5e44bf28
+const LIB_SHA256: [u8; 32] = [
+    0x52, 0x49, 0xf2, 0x41, 0xdc, 0xc6, 0x3d, 0xc2, 0xea, 0x57, 0x33, 0x55, 0xec, 0x3a, 0x15, 0x26,
+    0xa6, 0x94, 0xa8, 0x42, 0x06, 0xd2, 0xab, 0x2a, 0x39, 0xef, 0x48, 0x9d, 0x5e, 0x44, 0xbf, 0x28,
+];
+
+/// SHA-256 of the only `client-settings.json` this build accepts:
+/// bea14e1722a97c87041fd8d6dfbda83a02d82fa3939c8e8d762bcefb15e32aff
+/// Merged client-settings overrides passed to nativeInitClientSettings.
+const OVERRIDES: &core::ffi::CStr = c"{\"DFLogAssetProvider\":\"0\",\"DFLogHttpTrace\":\"0\",\"FIntRenderTextureTotalBudgetMB\":\"128\",\"FIntRenderTextureOrphanBudgetMB\":\"8\",\"FIntRenderTextureCompositorBudget\":\"32\",\"FIntTextureCompositorActiveJobs\":\"1\",\"FIntTextureCompositorLowResFactor\":\"2\",\"FIntTextureCompositorMeshCache\":\"16\",\"FFlagUseRuntimeMutexRvHttpClient\":\"False\",\"DFFlagHttpClientSkipRetryForStreamingRequests\":\"True\",\"FFlagLuaAppDefaultHttpRetry\":\"False\",\"FStringGraphicsVulkanShaderMTDenyPattern\":\"4318:.*\"}";
+
+/// Hashes the buffer that gets loaded, so the file cannot be swapped after the check.
+fn verify_library(data: &[u8]) -> Result<(), String> {
+    if integrity::sha256(data) != LIB_SHA256 {
+        return Err(String::from("libroblox.so is modified or the wrong version, not loading it"));
+    }
+    Ok(())
+}
+
+fn read_library() -> Result<Vec<u8>, String> {
+    let mut path = [0u8; 0x301];
+    path[..LIB.len()].copy_from_slice(LIB);
+    let path = core::ffi::CStr::from_bytes_until_nul(&path).unwrap();
+
+    let mut sd = FileSystem::open_sd_card().map_err(|e| format!("SD card: {e:?}"))?;
+    let mut file = sd
+        .open_file(path, OpenMode::READ)
+        .map_err(|e| format!("cannot open libroblox.so: {e:?}"))?;
+    let size = file.size().map_err(|e| format!("size: {e:?}"))? as usize;
+
+    let mut data = Vec::new();
+    data.try_reserve_exact(size)
+        .map_err(|_| String::from("out of memory (launch in title override mode)"))?;
+    data.resize(size, 0);
+    let mut done = 0;
+    while done < size {
+        let end = size.min(done + 0x40_0000);
+        let n = file
+            .read(done as i64, &mut data[done..end])
+            .map_err(|e| format!("read: {e:?}"))?;
+        if n == 0 {
+            return Err(String::from("short read"));
+        }
+        done += n;
+    }
+    Ok(data)
+}
+
+pub static HOST: host::Switch = host::Switch::new();
+
+/// What the watchdog shows while the library runs.
+static CONSTRUCTOR: AtomicU32 = AtomicU32::new(0);
+static FINISHED: AtomicU32 = AtomicU32::new(0);
+static IMAGE: AtomicU64 = AtomicU64::new(0);
+static ON_LOAD: AtomicU64 = AtomicU64::new(0);
+static INIT: AtomicU64 = AtomicU64::new(0);
+static INIT_ARRAY: AtomicU64 = AtomicU64::new(0);
+static INIT_COUNT: AtomicU32 = AtomicU32::new(0);
+static APPBRIDGE_WINDOW_REQUESTED: AtomicU32 = AtomicU32::new(0);
+static APPBRIDGE_WINDOW_READY: AtomicU32 = AtomicU32::new(0);
+static APP_PARAMS: AtomicUsize = AtomicUsize::new(0);
+
+fn build_init_params() -> jni::JObject {
+    let params = jni::new_instance("com/roblox/engine/jni/autovalue/InitParams");
+    let platform = jni::new_instance("com/roblox/engine/jni/model/PlatformParams");
+    let device = jni::new_instance("com/roblox/engine/jni/model/DeviceParams");
+    let surface = jni::new_instance("android/view/Surface");
+    let activity = jni::new_instance("com/roblox/client/RobloxActivity");
+    let context = jni::new_instance("android/content/Context");
+    let assets = jni::new_instance("android/content/res/AssetManager");
+    let resources = jni::new_instance("android/content/res/Resources");
+    let loader = jni::new_instance("java/lang/ClassLoader");
+    let manager = jni::new_instance("android/content/pm/PackageManager");
+    let window = jni::new_instance("android/view/Window");
+    let display = jni::new_instance("android/view/Display");
+    let view = jni::new_instance("android/view/View");
+    let holder = jni::new_instance("android/view/SurfaceHolder");
+
+    let text = |obj, field, value: &'static core::ffi::CStr| {
+        jni::set_object_field(obj, field, jni::new_utf8(value));
+    };
+    for (field, value) in [
+        ("deviceName", c"Nintendo Switch"),
+        ("manufacturer", c"Nintendo"),
+        ("osVersion", c"33"),
+        ("appVersion", c"2.750.0.2046"),
+        ("country", c"US"),
+        ("displayResolution", c"1280x720"),
+        ("networkType", c"wifi"),
+        ("deviceSku", c"nintendo-switch"),
+        ("socModel", c"Tegra X1"),
+        ("appBuildVariant", c"switch-homebrew"),
+        ("testDeviceName", c"Nintendo Switch"),
+    ] { text(device, field, value); }
+    for (field, value) in [
+        ("platform", c"Android"),
+        ("deviceName", c"Nintendo Switch"),
+        ("locale", c"en_us"),
+        ("assetFolderPath", asset_path()),
+    ] { text(platform, field, value); }
+    jni::set_object_field(platform, "surface", surface);
+    for (field, value) in [("width", 1280), ("height", 720), ("screenWidth", 1280),
+        ("screenHeight", 720), ("densityDpi", 240), ("viewportWidthMm", 135),
+        ("viewportHeightMm", 76)] { jni::set_int_field_value(platform, field, value); }
+    jni::set_float_field_value(platform, "dpiScale", 1.0);
+    jni::set_boolean_field_value(platform, "isTouchDevice", 1);
+    jni::set_boolean_field_value(platform, "isKeyboardDevice", 1);
+    jni::set_boolean_field_value(platform, "isMouseDevice", 0);
+    jni::set_boolean_field_value(platform, "isLuaHomePageEnabled", 1);
+    jni::set_boolean_field_value(platform, "isLuaGamesPageEnabled", 1);
+    jni::set_boolean_field_value(platform, "isLuaChatEnabled", 1);
+    jni::set_boolean_field_value(device, "cpu64Bit", 1);
+    jni::set_int_field_value(device, "deviceTotalMemoryMB", 2048);
+    jni::set_int_field_value(device, "displayPhysicalWidthPixels", 1280);
+    jni::set_int_field_value(device, "displayPhysicalHeightPixels", 720);
+    jni::set_int_field_value(device, "memoryClass", 512);
+    jni::set_int_field_value(device, "largeMemoryClass", 1024);
+
+    jni::set_object_field(params, "platformParams", platform);
+    jni::set_object_field(params, "deviceParams", device);
+    jni::set_object_field(params, "activity", activity);
+    jni::set_object_field(params, "robloxActivity", activity);
+    jni::set_object_field(params, "mainActivity", activity);
+    jni::set_object_field(params, "vrContext", activity);
+    jni::set_object_field(params, "context", context);
+    jni::set_object_field(params, "applicationContext", context);
+    jni::set_object_field(params, "assetManager", assets);
+    jni::set_object_field(params, "assets", assets);
+    jni::set_object_field(params, "resources", resources);
+    jni::set_object_field(params, "classLoader", loader);
+    jni::set_object_field(params, "packageManager", manager);
+    jni::set_object_field(params, "window", window);
+    jni::set_object_field(params, "display", display);
+    jni::set_object_field(params, "surface", surface);
+    jni::set_object_field(params, "surfaceHolder", holder);
+    jni::set_object_field(params, "view", view);
+    jni::set_object_field(params, "decorView", view);
+    jni::set_object_field(params, "rootView", view);
+    for (field, value) in [
+        ("baseURL", c"https://www.roblox.com/"),
+        ("userAgent", c"Roblox/2.750.0.2046 (Nintendo Switch; Android 13)"),
+        ("buildVariant", c"switch-homebrew"),
+        ("fastFlagsJson", c"{}"), ("fastFlags", c"{}"),
+        ("appParamsJson", c"{}"), ("appParams", c"{}"),
+        ("launchParams", c"{}"), ("assetPath", asset_path()),
+        ("packageName", c"com.roblox.client"), ("platformName", c"Android"),
+        ("appVersion", c"2.750.0.2046"), ("deviceName", c"Nintendo Switch"),
+        ("locale", c"en_us"),
+    ] { text(params, field, value); }
+    for (field, value) in [("screenWidth", 1280), ("screenHeight", 720),
+        ("densityDpi", 240), ("sdkVersion", 33)] { jni::set_int_field_value(params, field, value); }
+    for field in ["isTablet", "isPotato", "isVrDevice", "headless", "isHeadless",
+        "isFirstInstall", "isLowMemoryDevice"] { jni::set_boolean_field_value(params, field, 0); }
+    // Pass the real client settings into InitParams instead of an empty stub.
+    let loaded = settings::get();
+    let settings_cstr = loaded.as_deref().unwrap_or(c"{\"applicationSettings\":{}}");
+    jni::set_object_field(params, "clientSettingsJson", jni::new_utf8(settings_cstr));
+    jni::set_object_field(params, "clientSettings", jni::new_utf8(settings_cstr));
+    params
+}
+
+fn build_start_params(init: jni::JObject) -> jni::JObject {
+    let params = jni::new_instance("com/roblox/engine/jni/autovalue/StartAppParams");
+    for field in [
+        "platformParams", "activity", "robloxActivity", "mainActivity",
+        "vrContext", "context", "applicationContext", "assetManager", "assets",
+        "resources", "classLoader", "packageManager", "window", "display",
+        "surface", "surfaceHolder", "view", "decorView", "rootView",
+    ] {
+        jni::set_object_field(params, field, jni::get_object_field_value(init, field));
+    }
+    for (field, value) in [
+        ("appStarterPlace", c"rbxasset://places/Mobile.rbxl"),
+        ("appStarterScript", c"LuaAppStarterScript"),
+        ("appParams", c"{}"), ("appParamsJson", c"{}"), ("launchParams", c"{}"),
+        ("joinData", c"{}"), ("launchMode", c"normal"),
+        ("packageName", c"com.roblox.client"), ("platformName", c"Android"),
+        ("appVersion", c"2.750.0.2046"), ("deviceName", c"Nintendo Switch"),
+        ("locale", c"en_us"), ("selectedTheme", c"Dark"),
+    ] {
+        jni::set_object_field(params, field, jni::new_utf8(value));
+    }
+    jni::set_long_field_value(params, "appUserId", if jni::logged_in() { 0 } else { -1 });
+    jni::set_long_field_value(params, "placeId", 0);
+    jni::set_int_field_value(params, "membershipType", 0);
+    jni::set_int_field_value(params, "width", 1280);
+    jni::set_int_field_value(params, "height", 720);
+    jni::set_int_field_value(params, "screenWidth", 1280);
+    jni::set_int_field_value(params, "screenHeight", 720);
+    jni::set_int_field_value(params, "densityDpi", 240);
+    jni::set_int_field_value(params, "sdkVersion", 33);
+    for field in ["isUnder13", "headless", "isHeadless", "isFirstInstall", "isLowMemoryDevice"] {
+        jni::set_boolean_field_value(params, field, 0);
+    }
+    params
+}
+
+fn read_sd_file(name: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut path = [0u8; 0x301];
+    path[..name.len()].copy_from_slice(name);
+    let path = core::ffi::CStr::from_bytes_until_nul(&path).ok()?;
+    let mut sd = FileSystem::open_sd_card().ok()?;
+    let mut file = sd.open_file(path, OpenMode::READ).ok()?;
+    let size = file.size().ok()? as usize;
+    if size == 0 || size > limit { return None; }
+    let mut bytes = vec![0; size];
+    let mut done = 0;
+    while done < size {
+        let end = size.min(done + 0x40_0000);
+        let n = file.read(done as i64, &mut bytes[done..end]).ok()?;
+        if n == 0 { return None; }
+        done += n;
+    }
+    Some(bytes)
+}
+
+fn load_auth_cookie() -> Option<Vec<u8>> {
+    read_sd_file(b"/switch/spiked/auth-cookie.txt", 16 * 1024)
+}
+
+fn save_auth_cookie(data: &[u8]) -> Option<()> {
+    let path = c"/switch/spiked/auth-cookie.txt";
+    let mut sd = FileSystem::open_sd_card().ok()?;
+    let _ = sd.delete_file(path);
+    sd.create_file(path, data.len() as i64, 0).ok()?;
+    let mut file = sd.open_file(path, OpenMode::WRITE).ok()?;
+    file.write(0, data).ok()?;
+    file.flush().ok()
+}
+
+/// Runs the constructors and then `JNI_OnLoad`, away from the console thread.
+extern "C" fn start_library(_: u64) -> u64 {
+    type Init = extern "C" fn(i32, *const usize, *const usize);
+    let image = IMAGE.load(Relaxed);
+    let empty = [0usize; 1];
+    let call = |address: u64| {
+        // SAFETY: a relocated constructor inside the mapped library.
+        let f: Init = unsafe { core::mem::transmute(address as *const u8) };
+        f(0, empty.as_ptr(), empty.as_ptr());
+    };
+    if INIT.load(Relaxed) != 0 {
+        call(image + INIT.load(Relaxed));
+    }
+    let count = INIT_COUNT.load(Relaxed);
+    for i in 0..count {
+        // SAFETY: the relocated DT_INIT_ARRAY table.
+        let f = unsafe { *((image + INIT_ARRAY.load(Relaxed)) as *const u64).add(i as usize) };
+        if f == 0 || f == u64::MAX {
+            continue;
+        }
+        CONSTRUCTOR.store(i + 1, Relaxed);
+        call(f);
+    }
+    // SAFETY: the exported JNI_OnLoad(JavaVM*, void*).
+    let on_load: extern "C" fn(*const jni::JavaVM, *const core::ffi::c_void) -> i32 =
+        unsafe { core::mem::transmute(ON_LOAD.load(Relaxed) as *const u8) };
+    let (vm, _) = jni::create_java_vm();
+    on_load(vm, core::ptr::null());
+    // JNI_OnLoad is allowed to replace the function table in its JNIEnv.
+    // Give each subsequent native entry an independent wrapper over our base
+    // table so that one entry's hooks do not become the next entry's base.
+    let mut env = jni::new_environment();
+    let app_params = build_init_params();
+    APP_PARAMS.store(app_params as usize, Relaxed);
+    // JNI_OnLoad registers the native interface classes and caches their
+    // method IDs. Match the first two native startup steps used by the Android
+    // host; defer the parameterized AppBridge start until its Java objects are
+    // represented by the VM shim.
+    for symbol in [
+        "Java_com_roblox_engine_jni_NativeGLInterface_nativeGameGlobalInit",
+        "Java_com_roblox_engine_jni_NativeGLInterface_nativeUpdateAdapterInit",
+    ] {
+        if let Some(address) = android::export_symbol(symbol) {
+            let f: extern "C" fn(*const jni::JNIEnv, jni::JClass) =
+                unsafe { core::mem::transmute(address as *const u8) };
+            env = jni::new_environment();
+            f(env, 1 as jni::JClass);
+        } else {
+            log::line(&format!("native startup export missing: {symbol}"));
+        }
+    }
+    let settings_class = 1 as jni::JClass;
+    let setting_string = |name: &str, value: &'static core::ffi::CStr| {
+        if let Some(address) = android::export_symbol(name) {
+            let f: extern "C" fn(*const jni::JNIEnv, jni::JClass, jni::JString) =
+                unsafe { core::mem::transmute(address as *const u8) };
+            let env = jni::new_environment();
+            f(env, settings_class, value.as_ptr().cast_mut().cast());
+        } else {
+            log::line(&format!("NativeSettings export missing: {name}"));
+        }
+    };
+    if let Some(address) = android::export_symbol(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetBaseUrl",
+    ) {
+        let f: extern "C" fn(
+            *const jni::JNIEnv,
+            jni::JClass,
+            jni::JString,
+            jni::JString,
+        ) = unsafe { core::mem::transmute(address as *const u8) };
+        env = jni::new_environment();
+        f(
+            env,
+            settings_class,
+            c"https://www.roblox.com/".as_ptr().cast_mut().cast(),
+            c"https://api.roblox.com/".as_ptr().cast_mut().cast(),
+        );
+    }
+    for path in [
+        c"/switch/spiked/data",
+        c"/switch/spiked/cache",
+        c"/switch/spiked/files",
+        c"/switch/spiked/external",
+        c"/switch/spiked/assets",
+        c"/switch/spiked/android",
+    ] {
+        if let Some(address) = crate::files::resolve("mkdir") {
+            let mkdir: unsafe extern "C" fn(*const core::ffi::c_char, u32) -> i32 =
+                unsafe { core::mem::transmute(address as *const u8) };
+            let _ = unsafe { mkdir(path.as_ptr(), 0o755) };
+        }
+    }
+    setting_string(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetRobloxChannel",
+        c"production",
+    );
+    setting_string(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeOverrideChannelPlatformName",
+        c"GoogleAndroidApp",
+    );
+    setting_string(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetRobloxVersion",
+        c"2.750.0.2046",
+    );
+    setting_string(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetCacheDirectory",
+        c"/switch/spiked/cache",
+    );
+    setting_string(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetFilesDirectory",
+        c"/switch/spiked/files",
+    );
+    setting_string(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetExternalDirectory",
+        c"/switch/spiked/external",
+    );
+    setting_string(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetPreferencesFile",
+        c"/switch/spiked/prefs",
+    );
+    if let Some(address) = android::export_symbol(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetBaseDataDirectories",
+    ) {
+        let f: extern "C" fn(
+            *const jni::JNIEnv,
+            jni::JClass,
+            jni::JString,
+            jni::JString,
+        ) = unsafe { core::mem::transmute(address as *const u8) };
+        env = jni::new_environment();
+        f(
+            env,
+            settings_class,
+            c"/switch/spiked/data".as_ptr().cast_mut().cast(),
+            c"/switch/spiked/external".as_ptr().cast_mut().cast(),
+        );
+    }
+    if let Some(address) = android::export_symbol(
+        "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetDeviceInfo",
+    ) {
+        let f: extern "C" fn(*const jni::JNIEnv, jni::JClass, jni::JObject) =
+            unsafe { core::mem::transmute(address as *const u8) };
+        env = jni::new_environment();
+        f(env, settings_class, jni::get_object_field_value(app_params, "deviceParams"));
+    }
+    if let Some(bytes) = load_auth_cookie() {
+        if jni::set_auth_cookie(&bytes) {
+            if let Some(address) = android::export_symbol(
+                "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetMultipleCookies",
+            ) {
+                let mut value = [0u8; 16 * 1024];
+                let len = jni::auth_cookie(&mut value);
+                let mut header = Vec::from(&b".ROBLOSECURITY="[..]);
+                header.extend_from_slice(&value[..len]);
+                header.extend_from_slice(b"; Domain=roblox.com");
+                let cookie = nxrs::alloc::ffi::CString::new(header).ok();
+                if let Some(cookie) = cookie {
+                    let set: extern "C" fn(*const jni::JNIEnv, jni::JClass, jni::JString, jni::JString) =
+                        unsafe { core::mem::transmute(address as *const u8) };
+                    env = jni::new_environment();
+                    set(env, settings_class, jni::new_utf8(c"https://www.roblox.com/"), jni::new_utf8(&cookie));
+                }
+            }
+        } else {
+            log::line("auth-cookie.txt was rejected; expected a printable .ROBLOSECURITY value");
+        }
+    }
+    crate::servers::fetch_user_id();
+    if let Some(address) = android::export_symbol(
+        "Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings",
+    ) {
+        let settings = settings::get();
+        let init: extern "C" fn(
+            *const jni::JNIEnv,
+            jni::JClass,
+            jni::JString,
+            jni::JString,
+            jni::JString,
+        ) -> jni::JInt = unsafe { core::mem::transmute(address as *const u8) };
+        env = jni::new_environment();
+        init(
+            env,
+            1 as jni::JClass,
+            settings.as_deref().unwrap_or(c"{\"applicationSettings\":{}}").as_ptr().cast_mut().cast(),
+            OVERRIDES.as_ptr().cast_mut().cast(),
+            c"GoogleAndroidApp".as_ptr().cast_mut().cast(),
+        );
+    } else {
+        log::line("nativeInitClientSettings export missing");
+    }
+    // The main thread owns libnx's console until startup diagnostics are
+    // complete. Wait for it to release the default NWindow before letting
+    // the Android surface path use that window.
+    APPBRIDGE_WINDOW_REQUESTED.store(1, core::sync::atomic::Ordering::Release);
+    while APPBRIDGE_WINDOW_READY.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        unsafe { nxrs_sys::svcSleepThread(1_000_000) };
+    }
+    let init_symbol = "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2InitWithParams";
+    let mut app_bridge_ready = false;
+    if let Some(address) = android::export_symbol(init_symbol) {
+        env = jni::new_environment();
+        app_bridge_ready = crash::guarded_appbridge_call(
+            env, 1 as jni::JClass, app_params, address,
+        );
+        log::line(if app_bridge_ready {
+            "nativeAppBridgeV2InitWithParams returned"
+        } else {
+            "nativeAppBridgeV2InitWithParams fault recovered; using startup fallback"
+        });
+    } else {
+        log::line("nativeAppBridgeV2InitWithParams export missing");
+    }
+    let start_params = build_start_params(app_params);
+    if let Some(address) = android::export_symbol(
+        "Java_com_roblox_universalapp_cookie_JNICookieProtocol_updateOnSetCookieHandler",
+    ) {
+        let f: extern "C" fn(*const jni::JNIEnv, jni::JObject, jni::JObject) =
+            unsafe { core::mem::transmute(address as *const u8) };
+        env = jni::new_environment();
+        f(env,
+          jni::new_instance("com/roblox/universalapp/cookie/JNICookieProtocol"),
+          jni::new_instance("com/roblox/universalapp/cookie/JNICookieProtocol$OnSetCookieHandler"));
+    }
+    let start_symbol = "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartAppWithParams";
+    if let Some(address) = android::export_symbol(start_symbol) {
+        let started = crash::guarded_appbridge_call(
+            env, 1 as jni::JClass, start_params, address,
+        );
+        log::line(if started {
+            "nativeAppBridgeV2StartAppWithParams returned"
+        } else {
+            "nativeAppBridgeV2StartAppWithParams fault recovered"
+        });
+        app_bridge_ready |= started;
+    } else {
+        log::line("nativeAppBridgeV2StartAppWithParams export missing");
+    }
+    let id_fn = android::export_symbol(
+        "Java_com_roblox_universalapp_experience_JNIExperienceProtocol_getLaunchId");
+    let sub_fn = android::export_symbol(
+        "Java_com_roblox_universalapp_messagebus_MessageBus_doSubscribeRaw");
+    if let (Some(id_fn), Some(sub_fn)) = (id_fn, sub_fn) {
+        let get_id: extern "C" fn(*const jni::JNIEnv, jni::JObject) -> jni::JString =
+            unsafe { core::mem::transmute(id_fn as *const u8) };
+        let subscribe: extern "C" fn(*const jni::JNIEnv, jni::JObject, jni::JString, jni::JObject, u8) -> jni::JObject =
+            unsafe { core::mem::transmute(sub_fn as *const u8) };
+        env = jni::new_environment();
+        let id = get_id(env, jni::new_instance("com/roblox/universalapp/experience/JNIExperienceProtocol"));
+        subscribe(env,
+            jni::new_instance("com/roblox/universalapp/messagebus/MessageBus"), id,
+            jni::new_instance("com/roblox/universalapp/messagebus/RawCallback"), 0);
+    }
+    browser::bind();
+    FINISHED.store(1, core::sync::atomic::Ordering::SeqCst);
+    log::line(if app_bridge_ready {
+        "AppBridge startup calls completed; input adapter enabled"
+    } else {
+        "AppBridge native calls recovered/skipped; compatibility startup staged"
+    });
+    0
+}
+
+fn service_game_launch(json: &[u8]) {
+    let Some(request) = launch::parse(json) else {
+        log::line("launch request parse failed");
+        return;
+    };
+    let resolved_user = if request.user_id > 0 { request.user_id } else { jni::user_id() };
+    log::line(&format!(
+        "launch request accepted: placeId={} userId={} (resolved {})",
+        request.place_id, request.user_id, resolved_user
+    ));
+    let init = APP_PARAMS.load(Relaxed) as jni::JObject;
+    let Some(params) = launch::build_start_game_params(&request, init) else {
+        log::line("StartGameParams build failed");
+        return;
+    };
+    let env = jni::new_environment();
+    if let Some(address) = android::export_symbol(
+        "Java_com_roblox_engine_jni_NativeGLInterface_setTaskSchedulerBackgroundMode",
+    ) {
+        let f: extern "C" fn(*const jni::JNIEnv, jni::JClass, u8, jni::JString) =
+            unsafe { core::mem::transmute(address as *const u8) };
+        let reason = jni::new_utf8(c"ES.onSurfaceCreated");
+        f(env, 1 as jni::JClass, 0, reason);
+    }
+    if let Some(address) = android::export_symbol(
+        "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2StartGameWithParam",
+    ) {
+        let f: extern "C" fn(*const jni::JNIEnv, jni::JClass, jni::JObject) -> i32 =
+            unsafe { core::mem::transmute(address as *const u8) };
+        f(env, 1 as jni::JClass, params);
+    } else {
+        log::line("nativeAppBridgeV2StartGameWithParam export missing");
+    }
+    if let Some(address) = android::export_symbol(
+        "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2UpdateSurfaceGameWithPlatformParams",
+    ) {
+        let f: extern "C" fn(*const jni::JNIEnv, jni::JClass, jni::JObject, jni::JObject, jni::JObject) =
+            unsafe { core::mem::transmute(address as *const u8) };
+        f(env, 1 as jni::JClass,
+          jni::get_object_field_value(init, "surface"),
+          jni::get_object_field_value(init, "platformParams"),
+          jni::get_object_field_value(init, "activity"));
+    }
+}
+
+fn start(console: &mut Console) -> Result<(), String> {
+    let _ = writeln!(console, "Reading library...");
+    console.update();
+    let data = read_library()?;
+    verify_library(&data)?;
+    let elf = Elf::parse(&data).map_err(|e| format!("ELF: {e:?}"))?;
+    let size = elf.image_size();
+    let scan = elf.scan().map_err(|e| format!("scan: {e:?}"))?;
+    let _ = writeln!(console, "Image: {} MiB, TLS segment: {}", size >> 20, elf.has_tls);
+    let _ = writeln!(console, "Needs: {:?}", elf.needed().map_err(|e| format!("{e:?}"))?);
+    let _ = writeln!(console, "svc: {}, TPIDR_EL0 accesses: {}", scan.svc, scan.tpidr);
+    console.update();
+
+    // Veneer islands on both sides of the image keep branches in range.
+    let island = (scan.svc.max(1) * patch::VENEER).next_multiple_of(0x1000);
+    let _ = writeln!(console, "island {} MiB", (island * 2 + size) >> 20);
+    console.update();
+    let mut code = CodeMapping::reserve(island * 2 + size + STUBS)?;
+    let base = code.address;
+    let (before, rest) = code.image().split_at_mut(island);
+    let (image, rest) = rest.split_at_mut(size);
+    let (after, stubs) = rest.split_at_mut(island);
+    stubs.fill(0);
+    let stubs_at = base + (island * 2 + size) as u64;
+    before.fill(0);
+    after.fill(0);
+    let image_at = base + island as u64;
+    elf.load(image).map_err(|e| format!("load: {e:?}"))?;
+
+    let mut provided = 0;
+    let _ = writeln!(console, "relocating...");
+    console.update();
+    let report = elf
+        .relocate(image, image_at, |name, weak| {
+            if let Some(f) = shim::resolve(name) {
+                provided += 1;
+                Some(f)
+            } else if weak {
+                None
+            } else {
+                shim::stub(name, stubs, stubs_at)
+            }
+        })
+        .map_err(|e| format!("relocate: {e:?}"))?;
+    let _ = writeln!(console, "relocations done");
+    console.update();
+    let _ = writeln!(
+        console,
+        "Relocations: {}, unsupported: {}\nImports provided: {provided}",
+        report.applied,
+        report.unsupported,
+    );
+    if !report.unresolved.is_empty() {
+        return Err(format!("{} imports have no stub", report.unresolved.len()));
+    }
+    if report.unsupported != 0 {
+        log::line(&format!("WARNING: {} TLS/IFUNC relocations skipped", report.unsupported));
+    }
+    let regions = elf.regions().map_err(|e| format!("regions: {e:?}"))?;
+    let (mut used_after, mut used_before, mut patched, mut left) = (0, 0, 0, 0);
+    for r in regions.iter().filter(|r| r.flags & PF_X != 0) {
+        let at = image_at + r.start;
+        let part = &mut image[r.start as usize..(r.start + r.len) as usize];
+        let first = patch::patch(
+            part,
+            at,
+            after,
+            image_at + size as u64,
+            &mut used_after,
+            patch::entry(),
+        );
+        patched += first.done;
+        // Whatever the far island could not reach goes to the near one.
+        if first.left != 0 {
+            let second = patch::patch(part, at, before, base, &mut used_before, patch::entry());
+            patched += second.done;
+            left += second.left;
+        }
+    }
+    for r in regions.iter().filter(|r| r.flags & PF_X != 0) {
+        let part = &mut image[r.start as usize..(r.start + r.len) as usize];
+        elfload::use_physical_counter(part);
+    }
+    let _ = writeln!(console, "Syscalls patched: {patched}, out of reach: {left}");
+    console.update();
+
+    let rx = |start: usize| Region { start: start as u64, len: island as u64, flags: PF_R | PF_X };
+    let mut all = vec![rx(0)];
+    all.extend(regions.iter().map(|r| Region { start: r.start + island as u64, ..*r }));
+    all.push(rx(island + size));
+    all.push(Region { start: (island * 2 + size) as u64, len: STUBS as u64, flags: PF_R | PF_X });
+    let _ = writeln!(console, "committing code...");
+    console.update();
+    code.commit(all)?;
+    let _ = writeln!(console, "OK: library mapped at {image_at:#x}");
+    let (init, array, count) = elf.initializers();
+    let on_load = elf
+        .export("JNI_OnLoad")
+        .map_err(|e| format!("symbols: {e:?}"))?
+        .ok_or_else(|| String::from("JNI_OnLoad is not exported"))?;
+    IMAGE.store(image_at, Relaxed);
+    INIT.store(init.unwrap_or(0), Relaxed);
+    INIT_ARRAY.store(array, Relaxed);
+    INIT_COUNT.store(count as u32, Relaxed);
+    ON_LOAD.store(image_at + on_load, Relaxed);
+    let (headers, header_count) = elf.program_headers().map_err(|e| format!("phdrs: {e:?}"))?;
+    android::set_library(android::Library {
+        base: image_at,
+        size: size as u64,
+        // Copied into u64s so the table is aligned.
+        headers: headers
+            .chunks(8)
+            .map(|c| c.iter().rev().fold(0, |v, &b| v << 8 | u64::from(b)))
+            .collect(),
+        header_count,
+        exports: elf
+            .exports()
+            .map_err(|e| format!("exports: {e:?}"))?
+            .into_iter()
+            .map(|(name, at)| (String::from(name), at))
+            .collect(),
+    });
+    // The library stays mapped from here on: its threads keep running in it.
+    core::mem::forget(code);
+    drop(data);
+    let map_regions: Vec<(u64, u64, u32)> = regions
+        .iter()
+        .map(|r| (r.start, r.len, r.flags))
+        .collect();
+    shim::set_engine_map(image_at, &map_regions);
+
+    thread::create(&HOST, 8 << 20, start_library, 0).map_err(|e| format!("thread: {e}"))?;
+    let _ = writeln!(console, "running {count} constructors and JNI_OnLoad...");
+    Ok(())
+}
+
+/// The engine wants the folder that holds `configs/`, `fonts/` and so on: the
+/// APK's `assets/content` if it was unpacked with that folder.
+fn asset_path() -> &'static core::ffi::CStr {
+    let nested = c"/switch/spiked/assets/content";
+    // SAFETY: a NUL-terminated path.
+    let found = unsafe { files::sd_path(nested.as_ptr()) }.is_some_and(|p| files::exists(&p));
+    let path = if found { nested } else { c"/switch/spiked/assets" };
+    let probe = if found {
+        c"/switch/spiked/assets/content/configs"
+    } else {
+        c"/switch/spiked/assets/configs"
+    };
+    // SAFETY: as above.
+    if !unsafe { files::sd_path(probe.as_ptr()) }.is_some_and(|p| files::exists(&p)) {
+        log::line("WARNING: no configs folder under assets; unpack the APK's assets/content");
+    }
+    path
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
+    let mut console = Console::new();
+    log::clear();
+    // Faster CPU clock while loading. SAFETY: a plain applet request.
+    unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_FastLoad) };
+    let mut boosted = true;
+    // SAFETY: libnx returns a valid static default config, which we copy.
+    let mut net = unsafe { *nxrs_sys::bsdGetDefaultInitConfig() };
+    // Roblox loads many assets at once. Use more BSD sessions than the
+    // default 8, but stay below libnx's 16-session limit and the service limit.
+    // All sockets share one pool of `sb_efficiency` times the four maximum
+    // buffer sizes. The defaults fit about 45 TCP sockets; a game join needs
+    // more, so start each one smaller and make the pool bigger.
+    net.tcp_tx_buf_size = 0x4000;
+    net.tcp_rx_buf_size = 0x10000;
+    net.tcp_tx_buf_max_size = 0x80000;
+    net.tcp_rx_buf_max_size = 0x80000;
+    net.sb_efficiency = 8;
+    let rc = unsafe { nxrs_sys::bsdInitialize(&net, 12, nxrs_sys::BsdServiceType_BsdServiceType_User) };
+    if rc != 0 {
+        log::line(&format!("bsdInitialize failed: {rc:#x}; retrying with 8 sessions"));
+        net.tcp_tx_buf_max_size = 0x40000;
+        net.tcp_rx_buf_max_size = 0x40000;
+        net.sb_efficiency = 4;
+        let _ = unsafe { nxrs_sys::bsdInitialize(&net, 8, nxrs_sys::BsdServiceType_BsdServiceType_User) };
+    }
+    if log::VERBOSE {
+        jni::set_logger(log::line);
+    }
+    let mut pad = Pad::new_default();
+    let touch = TouchScreen::new();
+    let _ = writeln!(console, "spiked");
+    match Device::new() {
+        Ok(_) => { let _ = writeln!(console, "deko3d: device created"); }
+        Err(e) => { let _ = writeln!(console, "deko3d error: {e:?}"); }
+    }
+    match audio::start_worker() {
+        Ok(()) => { let _ = writeln!(console, "audio: AAudio bridge ready"); }
+        Err(error) => { log::line(error); let _ = writeln!(console, "audio: {error}"); }
+    }
+    let (_, env) = jni::create_java_vm();
+    jni::register_all();
+    let _ = writeln!(console, "JNI: stub VM created");
+
+    if let Err(e) = selftest::run(&mut console) {
+        let _ = writeln!(console, "SELF-TEST ERROR: {e}");
+    }
+    if let Err(e) = start(&mut console) {
+        let _ = writeln!(console, "ERROR: {e}");
+        log::line(&format!("startup error: {e}"));
+    }
+
+    let mut console = Some(console);
+    let mut frames = 0u32;
+    let mut roblox_input: Option<input::RobloxInput> = None;
+    let mut saved_cookie = load_auth_cookie().unwrap_or_default();
+    let mut launch_buf = vec![0u8; 64 * 1024];
+    let mut screen: Option<screen::Screen> = None;
+    // After a native screen closes, wait for release so the game gets no stray press.
+    let mut draining = false;
+    // Closing from the HOME menu must wait for the database to reach the card
+    // (15 seconds at most).
+    // SAFETY: a plain applet request, undone before the process ends.
+    unsafe { nxrs_sys::appletLockExit() };
+    ramfs::start_saver();
+    while applet::main_loop() {
+        frames += 1;
+        match browser::take() {
+            Some(browser::Request::Open(page)) => {
+                if screen.is_none() {
+                    screen = screen::Screen::new();
+                }
+                if let Some(screen) = screen.as_mut() {
+                    screen.open(page);
+                    if let Some(input) = roblox_input.as_mut() {
+                        input.release();
+                    }
+                    jni::set_buttons(0);
+                } else {
+                    log::line("browser: system font unavailable");
+                    browser::finish();
+                }
+            }
+            Some(browser::Request::Close) => {
+                if let Some(screen) = screen.as_mut().filter(|screen| screen.is_open()) {
+                    screen.close();
+                    draining = true;
+                    browser::finish();
+                }
+            }
+            None => {}
+        }
+        let launch_len = jni::take_launch_json(&mut launch_buf);
+        if launch_len > 0 {
+            service_game_launch(&launch_buf[..launch_len]);
+        }
+        if APPBRIDGE_WINDOW_REQUESTED.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
+            // consoleExit releases the default NWindow buffers so that Vulkan
+            // can create its surface on the library thread.
+            drop(console.take());
+            APPBRIDGE_WINDOW_READY.store(1, core::sync::atomic::Ordering::Release);
+        }
+        // Every five seconds, say where the library is.
+        if frames % 300 == 0 && ON_LOAD.load(Relaxed) != 0 {
+            let status = format!(
+                "status: finished={}, constructor={}, spawned={}, pthread_create={}/{}, last syscall={}, futex sleepers={}, game_loaded={}, frames shown={}, sockets={}/{}, received={} KiB, disk={} ms, written={} KiB at {} ms",
+                FINISHED.load(Relaxed),
+                CONSTRUCTOR.load(Relaxed),
+                host::SPAWNED.load(Relaxed),
+                compat::abi::PTHREAD_CREATE_CALLS.load(Relaxed),
+                compat::abi::PTHREAD_CREATE_FAILURES.load(Relaxed),
+                syscall::LAST.load(Relaxed),
+                syscall::WAITS.load(Relaxed),
+                jni::game_loaded(),
+                vk_overlay::SWAPS.load(Relaxed),
+                network::OPEN.load(Relaxed),
+                network::PEAK.load(Relaxed),
+                network::RECEIVED.load(Relaxed) >> 10,
+                host::DISK_US.load(Relaxed) / 1000,
+                host::DISK_WRITTEN.load(Relaxed) >> 10,
+                compat::Host::monotonic_ns(&HOST) / 1_000_000
+            );
+            if let Some(console) = console.as_mut() { let _ = writeln!(console, "{status}"); }
+            // The console is gone once the game has the screen.
+            if log::VERBOSE {
+                log::line(&status);
+            }
+            let mut buf = [0u8; 16 * 1024];
+            let n = jni::auth_cookie(&mut buf);
+            if n != 0 && saved_cookie[..] != buf[..n] && save_auth_cookie(&buf[..n]).is_some() {
+                saved_cookie = buf[..n].to_vec();
+                log::line("auth cookie saved");
+            }
+        }
+        pad.update();
+        if FINISHED.load(Relaxed) != 0 && roblox_input.is_none() {
+            roblox_input = input::RobloxInput::new(env);
+            log::line(if roblox_input.is_some() {
+                "Roblox Switch input adapter connected"
+            } else {
+                "Roblox Switch input exports are incomplete"
+            });
+        }
+        let touch_point = touch.first_touch();
+        let point = touch_point.as_ref().map(|t| (t.x, t.y));
+        if let Some(native) = screen.as_mut().filter(|screen| screen.is_open()) {
+            let outcome = native.update(&pad, point);
+            if !matches!(outcome, screen::Outcome::Stay) {
+                native.close();
+                draining = true;
+                browser::finish();
+                if let screen::Outcome::Join(json) = outcome {
+                    service_game_launch(json.as_bytes());
+                }
+            }
+        } else if draining {
+            draining = pad.buttons().bits() != 0 || point.is_some();
+        } else {
+            jni::set_buttons(pad.buttons().bits());
+            if let Some((x, y)) = point {
+                jni::set_touch(x, y);
+                if let Some(console) = console.as_mut() { let _ = writeln!(console, "touch: {x} {y}"); }
+            }
+            if let Some(input) = roblox_input.as_mut() {
+                input.update(&pad, point);
+            }
+            if point.is_none() {
+                keyboard::service();
+            }
+        }
+        if let Ok(now) = time::current_time(Clock::UserSystemClock) {
+            jni::set_process_time(now);
+        }
+        // The console update waits for vsync. Once it is gone, sleep instead,
+        // or this loop takes a whole core away from the engine.
+        match console.as_mut() {
+            Some(console) => console.update(),
+            // SAFETY: sleeps the calling thread.
+            None => unsafe { nxrs_sys::svcSleepThread(16_000_000) },
+        }
+        if boosted && vk_overlay::SWAPS.load(Relaxed) > 0 {
+            // FastLoad lowers the GPU clock, so drop it once frames appear.
+            // SAFETY: a plain applet request.
+            unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_Normal) };
+            boosted = false;
+        }
+    }
+    ramfs::save();
+    // SAFETY: matches the lock above.
+    unsafe { nxrs_sys::appletUnlockExit() };
+    // The engine still has live threads using libnx services. Running libnx's
+    // normal exit cleanup (and the manual appletExit) produced a 2345-0011
+    // (BadInput) fatal report, so end the process directly instead.
+    // SAFETY: terminates this process; it does not return.
+    unsafe { nxrs_sys::svcExitProcess() }
+}

@@ -1,0 +1,135 @@
+spiked Source-Available License, Version 1.0
+
+Copyright (c) 2026, Cristian Izzo
+All rights reserved.
+
+This is a source-available license. It is not an open source license.
+
+1. DEFINITIONS
+
+"Author" means Cristian Izzo.
+
+"Software" means the code and other material in this repository that belongs to
+the Author. It does not include Third-Party Material (section 7).
+
+"Official Repository" means https://github.com/Cristiandis/spiked, or a
+successor location announced there by the Author.
+
+"Binary" means any compiled, linked, assembled or packaged form of the
+Software or of a Modified Version, including executables, libraries, NRO, NSP
+and NSO files, and archives or installers that contain any of them.
+
+"Modified Version" means any work based on the Software that changes it, adds
+to it, or includes a portion of it.
+
+"Distribute" means to make a copy available to anyone else by any means,
+including releases, file hosts, chat servers, forums, torrents, package
+repositories and CI artifacts that others can download.
+
+2. WHAT YOU MAY DO
+
+Subject to the conditions in this license, you may:
+
+a. view and study the source code;
+b. build Binaries yourself and use them for your own use;
+c. modify the source code;
+d. Distribute the source code, modified or not, in source form only; and
+e. download and use the official Binaries that the Author publishes in the
+   Official Repository.
+
+3. NO BINARY DISTRIBUTION
+
+You may not Distribute any Binary, whether it is an official Binary or one you
+built, modified or unmodified, free of charge or paid, without the Author's
+prior written permission. This includes re-uploading or mirroring official
+releases. Linking to the release page of the Official Repository is allowed.
+
+4. CONDITIONS FOR DISTRIBUTING SOURCE CODE
+
+When you Distribute source code of the Software or of a Modified Version, you
+must:
+
+a. include this license and the NOTICE file, unaltered;
+b. keep all copyright, license and attribution notices;
+c. credit the Author and link to the Official Repository prominently at the top
+   of the README or equivalent front page;
+d. for a Modified Version, state clearly that it is unofficial, describe it as
+   changed, and not present it as made or endorsed by the Author;
+e. license the portions that come from the Software under this license, with no
+   additional permissions; and
+f. not include Binaries of the Software or of a Modified Version.
+
+5. NAMES
+
+You may not use "spiked" as the name of a Modified Version, or use the Author's
+name to endorse or promote it, without prior written permission. You may state
+truthfully that your work is based on spiked. You may not publish anything that
+presents itself as an official release of spiked.
+
+6. INTEGRITY CHECKS
+
+The Software contains three integrity checks:
+
+- `verify_library` in `spiked/src/main.rs`, which compares the SHA-256 of the
+  loaded `libroblox.so` against the `lib_sha256` value in the signed lock file
+  using `integrity::sha256` in `spiked/src/integrity.rs`.
+- `parse` in `spiked/src/update.rs`, which checks the lock file signature
+  against `PUBLIC_KEY` from `lock/public.key` before the lock file is used.
+- `valid` in `spiked/src/settings.rs`, which checks that the downloaded or
+  cached client settings are complete JSON with a non-empty
+  `applicationSettings` object.
+
+Modified Versions must not remove, patch, disable, skip, or weaken these three
+checks. Modified Versions must not change them so that a modified or
+wrong-version `libroblox.so` is accepted, so that an unsigned or modified lock
+file is accepted, or so that invalid client settings are accepted. Providing
+tools, patches, instructions, or documentation for that purpose is also not
+permitted.
+
+This section does not restrict changing how the Software presents the Switch as
+an Android device to Roblox, or changing any other part of the port, within the
+other terms of this license.
+
+7. THIRD-PARTY MATERIAL
+
+This license does not apply to, and does not restrict:
+
+a. portions derived from Mocktail, which stay under the Apache License,
+   Version 2.0 (see NOTICE and LICENSES/Apache-2.0.txt);
+b. other third-party code, libraries or assets, which stay under their own
+   licenses; or
+c. the Roblox client or any other third-party software.
+
+The Author's own changes and additions in files that also contain Third-Party
+Material are covered by this license.
+
+8. CONTRIBUTIONS
+
+If you submit a contribution to the Official Repository, you confirm that you
+have the right to submit it, and you grant the Author a perpetual, worldwide,
+royalty-free, irrevocable license to use, modify, distribute (in source and
+binary form) and relicense it.
+
+9. EARLIER VERSIONS
+
+This license applies to the versions of the Software that are published with
+it. It does not revoke any license already granted for earlier versions.
+
+10. TERMINATION
+
+If you violate any term of this license, all permissions it grants you end
+automatically.
+
+11. NO WARRANTY AND LIMITATION OF LIABILITY
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE
+LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR
+CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF
+SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS
+INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN
+CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE)
+ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE
+POSSIBILITY OF SUCH DAMAGE.
