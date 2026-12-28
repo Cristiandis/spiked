@@ -83,37 +83,42 @@ jobs:
           if-no-files-found: error
 
   macos:
-    name: macos ${{ matrix.target }}
+    name: macos universal
     needs: version
-    runs-on: ${{ matrix.runner }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - runner: macos-15-intel
-            target: x86_64-apple-darwin
-          - runner: macos-15
-            target: aarch64-apple-darwin
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
       - uses: Swatinem/rust-cache@v2
 
       - name: Build spiked-prep
-        run: cargo build --release --locked -p spiked-prep
+        run: |
+          set -euo pipefail
+          cargo build --release --locked -p spiked-prep --target aarch64-apple-darwin
+          cargo build --release --locked -p spiked-prep --target x86_64-apple-darwin
+
+      - name: Build universal binary
+        run: |
+          set -euo pipefail
+          mkdir -p universal
+          lipo -create \
+            -output universal/spiked-prep \
+            target/aarch64-apple-darwin/release/spiked-prep \
+            target/x86_64-apple-darwin/release/spiked-prep
 
       - name: Package
         run: |
           set -euo pipefail
           version="${{ needs.version.outputs.version }}"
-          target="${{ matrix.target }}"
           mkdir -p dist staging
-          cp target/release/spiked-prep LICENSE README.md staging/
-          tar -cJf "dist/spiked-prep-${version}-${target}.tar.xz" -C staging .
+          cp universal/spiked-prep LICENSE README.md staging/
+          tar -cJf "dist/spiked-prep-${version}-universal-apple-darwin.tar.xz" -C staging .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: spiked-prep-${{ matrix.target }}
+          name: spiked-prep-macos-universal
           path: dist/*.tar.xz
           if-no-files-found: error
 
