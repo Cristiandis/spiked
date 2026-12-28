@@ -82,45 +82,46 @@ jobs:
           path: dist/*.AppImage
           if-no-files-found: error
 
-  macos:
-    name: macos universal
-    needs: version
-    runs-on: macos-latest
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - uses: Swatinem/rust-cache@v2
-
-      - name: Build spiked-prep
-        run: |
-          set -euo pipefail
-          cargo build --release --locked -p spiked-prep --target aarch64-apple-darwin
-          cargo build --release --locked -p spiked-prep --target x86_64-apple-darwin
-
-      - name: Build universal binary
-        run: |
-          set -euo pipefail
-          mkdir -p universal
-          lipo -create \
-            -output universal/spiked-prep \
-            target/aarch64-apple-darwin/release/spiked-prep \
-            target/x86_64-apple-darwin/release/spiked-prep
-
-      - name: Package
-        run: |
-          set -euo pipefail
-          version="${{ needs.version.outputs.version }}"
-          mkdir -p dist staging
-          cp universal/spiked-prep LICENSE README.md staging/
-          tar -cJf "dist/spiked-prep-${version}-universal-apple-darwin.tar.xz" -C staging .
-
-      - uses: actions/upload-artifact@v4
-        with:
-          name: spiked-prep-macos-universal
-          path: dist/*.tar.xz
-          if-no-files-found: error
+  # Disabled for now: the GitHub macOS runner never starts.
+  # macos:
+  #   name: macos universal
+  #   needs: version
+  #   runs-on: macos-latest
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: dtolnay/rust-toolchain@stable
+  #       with:
+  #         targets: aarch64-apple-darwin,x86_64-apple-darwin
+  #     - uses: Swatinem/rust-cache@v2
+  #
+  #     - name: Build spiked-prep
+  #       run: |
+  #         set -euo pipefail
+  #         cargo build --release --locked -p spiked-prep --target aarch64-apple-darwin
+  #         cargo build --release --locked -p spiked-prep --target x86_64-apple-darwin
+  #
+  #     - name: Build universal binary
+  #       run: |
+  #         set -euo pipefail
+  #         mkdir -p universal
+  #         lipo -create \
+  #           -output universal/spiked-prep \
+  #           target/aarch64-apple-darwin/release/spiked-prep \
+  #           target/x86_64-apple-darwin/release/spiked-prep
+  #
+  #     - name: Package
+  #       run: |
+  #         set -euo pipefail
+  #         version="${{ needs.version.outputs.version }}"
+  #         mkdir -p dist staging
+  #         cp universal/spiked-prep LICENSE README.md staging/
+  #         tar -cJf "dist/spiked-prep-${version}-universal-apple-darwin.tar.xz" -C staging .
+  #
+  #     - uses: actions/upload-artifact@v4
+  #       with:
+  #         name: spiked-prep-macos-universal
+  #         path: dist/*.tar.xz
+  #         if-no-files-found: error
 
   windows:
     name: windows x64
@@ -151,7 +152,7 @@ jobs:
 
   publish:
     if: startsWith(github.ref, 'refs/tags/')
-    needs: [linux, macos, windows]
+    needs: [linux, windows]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
