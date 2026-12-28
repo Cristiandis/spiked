@@ -40,6 +40,7 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use core::fmt::Write;
 use elfload::{Elf, PF_R, PF_X, Region};
 use nxrs::alloc::{format, string::String, vec, vec::Vec};
+use nxrs::alloc::ffi::CString;
 use nxrs::applet;
 use nxrs::console::Console;
 use nxrs::fs::{FileSystem, OpenMode};
@@ -231,7 +232,7 @@ fn build_start_params(init: jni::JObject) -> jni::JObject {
         ("joinData", c"{}"), ("launchMode", c"normal"),
         ("packageName", c"com.roblox.client"), ("platformName", c"Android"),
         ("appVersion", c"2.750.0.2046"), ("deviceName", c"Nintendo Switch"),
-        ("locale", c"en_us"), ("selectedTheme", c"Dark"),
+        ("locale", c"en_us"), ("selectedTheme", jni::theme_name()),
     ] {
         jni::set_object_field(params, field, jni::new_utf8(value));
     }
@@ -271,6 +272,75 @@ fn read_sd_file(name: &[u8], limit: usize) -> Option<Vec<u8>> {
 
 fn load_auth_cookie() -> Option<Vec<u8>> {
     read_sd_file(b"/switch/spiked/auth-cookie.txt", 16 * 1024)
+}
+
+/// Reads the console theme and makes it the default.
+fn read_system_theme() {
+    use nxrs_sys as sys;
+    // SAFETY: setsys is closed again, and `color` is a valid out pointer.
+    unsafe {
+        if sys::setsysInitialize() != 0 {
+            return;
+        }
+        let mut color: sys::ColorSetId = 0;
+        if sys::setsysGetColorSetId(&mut color) == 0 {
+            jni::set_dark_theme(color == sys::ColorSetId_ColorSetId_Dark);
+        }
+        sys::setsysExit();
+    }
+}
+
+/// Roblox's saved theme choice, from appStorage.json.
+fn saved_theme() -> Option<bool> {
+    let bytes = read_sd_file(
+        b"/switch/spiked/files/appData/LocalStorage/appStorage.json",
+        8 * 1024 * 1024,
+    )?;
+    let storage: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let read_theme = |value: &serde_json::Value| match value.as_str() {
+        Some("dark" | "systemDark") => Some(true),
+        Some("light" | "systemLight") => Some(false),
+        _ => None,
+    };
+    let user = jni::user_id();
+    if user > 0 {
+        if let Some(encoded) = storage.get("DeviceLevelTheme").and_then(serde_json::Value::as_str) {
+            if let Ok(themes) = serde_json::from_slice::<serde_json::Value>(encoded.as_bytes()) {
+                let key = format!("{user}");
+                if let Some(dark) = themes.get(key.as_str()).and_then(read_theme) {
+                    return Some(dark);
+                }
+            }
+        }
+    }
+    storage.get("AuthenticatedTheme").and_then(read_theme)
+}
+
+/// A saved Roblox choice wins over the console theme.
+fn resolve_theme() {
+    if let Some(dark) = saved_theme() {
+        jni::set_dark_theme(dark);
+    }
+}
+
+/// OVERRIDES plus the APK's default app policy with no forced theme, as
+/// Mocktail does, so Roblox can offer the theme choice.
+fn client_overrides() -> Option<CString> {
+    const POLICY: [&[u8]; 2] = [
+        b"/switch/spiked/assets/content/guac/defaultConfigs/GuacDefaultPolicy-GlobalDist.json",
+        b"/switch/spiked/assets/guac/defaultConfigs/GuacDefaultPolicy-GlobalDist.json",
+    ];
+    let bytes = POLICY.iter().find_map(|path| read_sd_file(path, 1024 * 1024))?;
+    let mut policy: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let fields = policy.as_object_mut()?;
+    fields.insert(String::from("ForceTheme"), serde_json::Value::from(""));
+
+    let mut overrides: serde_json::Value = serde_json::from_slice(OVERRIDES.to_bytes()).ok()?;
+    overrides.as_object_mut()?.insert(
+        String::from("FStringAppConfigurationOverrideAppPolicy"),
+        serde_json::Value::from(serde_json::to_string(&policy).ok()?),
+    );
+    CString::new(serde_json::to_string(&overrides).ok()?).ok()
 }
 
 fn save_auth_cookie(data: &[u8]) -> Option<()> {
@@ -452,6 +522,7 @@ extern "C" fn start_library(_: u64) -> u64 {
         }
     }
     crate::servers::fetch_user_id();
+    resolve_theme();
     if let Some(address) = android::export_symbol(
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings",
     ) {
@@ -464,11 +535,12 @@ extern "C" fn start_library(_: u64) -> u64 {
             jni::JString,
         ) -> jni::JInt = unsafe { core::mem::transmute(address as *const u8) };
         env = jni::new_environment();
+        let overrides = client_overrides();
         init(
             env,
             1 as jni::JClass,
             settings.as_deref().unwrap_or(c"{\"applicationSettings\":{}}").as_ptr().cast_mut().cast(),
-            OVERRIDES.as_ptr().cast_mut().cast(),
+            overrides.as_deref().unwrap_or(OVERRIDES).as_ptr().cast_mut().cast(),
             c"GoogleAndroidApp".as_ptr().cast_mut().cast(),
         );
     } else {
@@ -750,6 +822,7 @@ fn asset_path() -> &'static core::ffi::CStr {
 pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut console = Console::new();
     log::clear();
+    read_system_theme();
     // Faster CPU clock while loading. SAFETY: a plain applet request.
     unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_FastLoad) };
     let mut boosted = true;

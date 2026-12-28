@@ -72,6 +72,22 @@ static WEB_VIEW_ECHO_CALLBACK: AtomicUsize = AtomicUsize::new(0);
 static LAUNCH_LEN: AtomicUsize = AtomicUsize::new(0);
 static LAUNCH_READY: AtomicBool = AtomicBool::new(false);
 static mut LAUNCH_JSON: [u8; LAUNCH_CAPACITY] = [0; LAUNCH_CAPACITY];
+static DARK_THEME: AtomicBool = AtomicBool::new(true);
+
+/// Sets the theme that the Java theme queries and `selectedTheme` use.
+pub fn set_dark_theme(dark: bool) {
+    DARK_THEME.store(dark, Relaxed);
+}
+
+/// The theme name for `selectedTheme` and `getTheme`.
+pub fn theme_name() -> &'static core::ffi::CStr {
+    if DARK_THEME.load(Relaxed) { c"Dark" } else { c"Light" }
+}
+
+fn system_theme_code() -> JInt {
+    if DARK_THEME.load(Relaxed) { 4 } else { 3 }
+}
+
 
 /// Takes the most recent ExperienceProtocol launch JSON, if one arrived.
 pub fn take_launch_json(out: &mut [u8]) -> usize {
@@ -556,6 +572,7 @@ extern "C" fn call_static_int_method_v(
         None => return 0,
     };
     log(&alloc::format!("CallStaticIntMethodV {}", name));
+    if name == "getSystemTheme" { return system_theme_code(); }
     0
 }
 
@@ -575,6 +592,7 @@ extern "C" fn call_long_method_v(
 
 extern "C" fn call_int_method(_env: JNIEnv, object: JObject, method: JMethodID) -> JInt {
     let Some(name) = (if method.is_null() { None } else { unsafe { core::ffi::CStr::from_ptr(method.cast()).to_str().ok() } }) else { return 0; };
+    if name == "getSystemTheme" { return system_theme_code(); }
     let field = normalized_getter_field(name).unwrap_or_else(|| String::from(getter_field(name)));
     get_field_value(object as usize, &field).map(|v| v as JInt).unwrap_or_else(|| match field.as_str() {
         "width" | "screenWidth" => 1280,
@@ -642,6 +660,37 @@ fn make_device_static_params() -> JObject {
     obj
 }
 
+/// Resolves a class name from `ClassLoader.loadClass` or `findClass`.
+fn class_object_for_name(name: JObject) -> JObject {
+    let mut bytes = [0u8; 512];
+    let n = copy_string_utf8(name as JString, &mut bytes);
+    if n == 0 { return core::ptr::null_mut(); }
+    let path = String::from_utf8_lossy(&bytes[..n]).replace('.', "/");
+    intern_class(&path) as JObject
+}
+
+/// One-argument varargs `CallObjectMethod`: on aarch64 the first variadic
+/// argument arrives like a fourth fixed argument.
+extern "C" fn call_object_method_varargs(env: JNIEnv, object: JObject, method: JMethodID, arg0: usize) -> JObject {
+    if method.is_null() { return core::ptr::null_mut(); }
+    let name = unsafe { core::ffi::CStr::from_ptr(method.cast()).to_str().unwrap_or("") };
+    if matches!(name, "loadClass" | "findClass") {
+        return class_object_for_name(arg0 as JObject);
+    }
+    call_object_method(env, object, method)
+}
+
+/// `CallObjectMethodA`: `args` points to an array of `jvalue`.
+extern "C" fn call_object_method_array(env: JNIEnv, object: JObject, method: JMethodID, args: *const usize) -> JObject {
+    if method.is_null() { return core::ptr::null_mut(); }
+    let name = unsafe { core::ffi::CStr::from_ptr(method.cast()).to_str().unwrap_or("") };
+    if matches!(name, "loadClass" | "findClass") {
+        if args.is_null() { return core::ptr::null_mut(); }
+        return class_object_for_name(unsafe { *args } as JObject);
+    }
+    call_object_method(env, object, method)
+}
+
 fn call_object_method(_env: JNIEnv, object: JObject, method: JMethodID) -> JObject {
     if method.is_null() { return core::ptr::null_mut(); }
     let name = unsafe { core::ffi::CStr::from_ptr(method.cast()).to_str().unwrap_or("") };
@@ -661,7 +710,7 @@ fn call_object_method(_env: JNIEnv, object: JObject, method: JMethodID) -> JObje
         "getUsername" | "getDisplayName" => Some(c""),
         "getAlternateName" => Some(c""),
         "getPlatformName" => Some(c"Nintendo Switch"),
-        "getTheme" => Some(c"Dark"),
+        "getTheme" => Some(theme_name()),
         _ => None,
     };
     if let Some(value) = user_text {
@@ -703,6 +752,9 @@ extern "C" fn call_object_method_v(env: JNIEnv, object: JObject, method: JMethod
     let name = unsafe { core::ffi::CStr::from_ptr(method.cast()).to_str().unwrap_or("") };
     if matches!(name, "getCookie" | "nativeGetCookiesForDomain") { log(&alloc::format!("cookie requested via {name}")); return cookie_header_string(env); }
     let args = if vl.is_null() { [0; 4] } else { unsafe { va_args(&mut *vl) } };
+    if matches!(name, "loadClass" | "findClass") {
+        return class_object_for_name(args[0] as JObject);
+    }
     if name == "run" {
         log("WebView availability requested");
         return new_utf8(c"{\"available\":true}");
@@ -806,7 +858,7 @@ extern "C" fn call_boolean_method_v(_env: JNIEnv, object: JObject, method: JMeth
 extern "C" fn call_boolean_method(_env: JNIEnv, object: JObject, method: JMethodID) -> JBoolean {
     if method.is_null() { return 0; }
     let name = unsafe { core::ffi::CStr::from_ptr(method.cast()).to_str().unwrap_or("") };
-    if name == "supportsAAudio" { return 1; }
+    if matches!(name, "supportsAAudio" | "isSystemThemeAvailable") { return 1; }
     let field = object_method_field(name);
     let value = get_field_value(object as usize, &field).map(|value| value as JBoolean).unwrap_or(0);
     log(&alloc::format!("CallBooleanMethod {name} object={:#x} field={field} result={value}", object as usize));
@@ -1139,9 +1191,9 @@ pub fn init() {
         *base.add(30) = new_object as *const () as usize; // NewObjectA
         *base.add(31) = get_object_class as *const () as usize; // GetObjectClass
         *base.add(33) = get_method_id as *const () as usize; // GetMethodID
-        *base.add(34) = call_object_method as *const () as usize; // CallObjectMethod
+        *base.add(34) = call_object_method_varargs as *const () as usize; // CallObjectMethod
         *base.add(35) = call_object_method_v as *const () as usize; // CallObjectMethodV
-        *base.add(36) = call_object_method as *const () as usize; // CallObjectMethodA
+        *base.add(36) = call_object_method_array as *const () as usize; // CallObjectMethodA
         *base.add(37) = call_boolean_method as *const () as usize; // CallBooleanMethod
         *base.add(38) = call_boolean_method_v as *const () as usize; // CallBooleanMethodV
         *base.add(39) = call_boolean_method as *const () as usize; // CallBooleanMethodA
