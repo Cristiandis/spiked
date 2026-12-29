@@ -120,8 +120,12 @@ exports! {
             0x0b => 1024,         // open files
             0x27 | 0x28 => 4096,  // page size
             0x60 | 0x61 => 3,     // application cores
-            0x62 => (3 << 30) / 4096,
-            0x63 => (1 << 30) / 4096,
+            // Total and free pages, from the arena the library allocates from.
+            0x62 | 0x63 => {
+                let (used, size) = rt().arena.usage(rt().host);
+                let bytes = if name == 0x62 { size } else { size.saturating_sub(used) };
+                (bytes / 4096) as i64
+            }
             _ => { set_errno(EINVAL); -1 }
         }
     }

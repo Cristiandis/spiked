@@ -183,8 +183,9 @@ exports! {
     sysinfo(out: *mut [u64; 14]) -> i32 {
         let mut s = [0u64; 14];
         s[0] = rt().host.monotonic_ns() / 1_000_000_000;
-        s[4] = 3 << 30; // total RAM
-        s[5] = 1 << 30; // free RAM
+        let (used, size) = rt().arena.usage(rt().host);
+        s[4] = size; // total RAM
+        s[5] = size.saturating_sub(used); // free RAM
         s[10] = 1; // procs (u16)
         s[13] = 1; // mem_unit
         unsafe { out.write(s) };

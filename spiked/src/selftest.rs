@@ -20,6 +20,15 @@ extern "C" fn on_svc(frame: &mut patch::Frame) {
     frame.x[0] = unsafe { syscall::dispatch(rt.host, &rt.arena, frame.x[8], args) } as u64;
 }
 
+/// The arena's size and how much of it is free, in bytes. It is what the library
+/// allocates from, so it is what "free memory" has to mean to it.
+pub fn memory() -> Option<(u64, u64)> {
+    // SAFETY: null, or set once by `run` and never freed.
+    let rt = unsafe { RUNTIME.load(Acquire).as_ref() }?;
+    let (used, size) = rt.arena.usage(rt.host);
+    Some((size, size.saturating_sub(used)))
+}
+
 pub fn run(console: &mut Console) -> Result<(), String> {
     // Also serves the library's own mmap calls, which is its main heap. Take
     // the largest block that fits and leave room for our own newlib heap.

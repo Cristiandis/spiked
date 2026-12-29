@@ -307,6 +307,8 @@ unsafe extern "C" fn asset_open(_manager: u64, name: *const c_char, _mode: i32) 
         fn fopen(path: *const u8, mode: *const u8) -> *mut c_void;
         fn fread(out: *mut u8, size: usize, n: usize, f: *mut c_void) -> usize;
         fn fclose(f: *mut c_void) -> i32;
+        fn fseek(f: *mut c_void, off: i64, whence: i32) -> i32;
+        fn ftell(f: *mut c_void) -> i64;
     }
     // SAFETY: NUL-terminated name from the caller.
     let name = unsafe { text(name) };
@@ -334,15 +336,19 @@ unsafe extern "C" fn asset_open(_manager: u64, name: *const c_char, _mode: i32) 
             crate::log::line(&format!("asset not found: {name}"));
             return core::ptr::null_mut();
         }
+        // One read of the whole file: each small read is a round trip to the
+        // file system service, and a growing buffer is copied again and again.
+        fseek(file, 0, 2);
+        let size = ftell(file).max(0) as usize;
+        fseek(file, 0, 0);
         let mut data = Vec::new();
-        let mut chunk = [0u8; 4096];
-        loop {
-            let n = fread(chunk.as_mut_ptr(), 1, chunk.len(), file);
-            if n == 0 {
-                break;
-            }
-            data.extend_from_slice(&chunk[..n]);
+        if data.try_reserve_exact(size).is_err() {
+            fclose(file);
+            return core::ptr::null_mut();
         }
+        data.resize(size, 0);
+        let n = fread(data.as_mut_ptr(), 1, size, file);
+        data.truncate(n);
         fclose(file);
         let transcode_path = if crate::etc1_sky::is_bundled_sky_texture(name) {
             name

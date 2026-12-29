@@ -1,6 +1,6 @@
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use nxrs::alloc::{boxed::Box, collections::BTreeMap, sync::Arc, vec::Vec};
 
 #[repr(C)]
@@ -40,6 +40,19 @@ static LOCK: compat::sync::Mutex = compat::sync::Mutex::new();
 static SAVING: compat::sync::Mutex = compat::sync::Mutex::new();
 /// Set when the RAM copy differs from the card.
 static DIRTY: AtomicBool = AtomicBool::new(false);
+
+/// When the RAM copy last changed, on the monotonic clock.
+static CHANGED_NS: AtomicU64 = AtomicU64::new(0);
+
+/// The saver waits for this long without changes...
+const QUIET_NS: u64 = 5_000_000_000;
+/// ...but never leaves a change unsaved for much longer than this.
+const MAX_WAIT_NS: u64 = 120_000_000_000;
+
+fn changed() {
+    CHANGED_NS.store(compat::Host::monotonic_ns(&crate::HOST), Ordering::Relaxed);
+    DIRTY.store(true, Ordering::Release);
+}
 
 /// The database and its companions, as path endings after the database's name.
 const PARTS: [&[u8]; 3] = [b"", b"-wal", b"-journal"];
@@ -148,7 +161,7 @@ pub fn unlink(path: &[u8]) -> bool {
     with(|s| {
         let removed = entry(s, path).take().is_some();
         if removed {
-            DIRTY.store(true, Ordering::Release);
+            changed();
         }
         removed
     })
@@ -159,13 +172,13 @@ pub fn open(path: &[u8], create: bool, truncate: bool) -> *mut c_void {
         let slot = entry(s, path);
         if slot.is_none() && create {
             *slot = Some(Arc::new(UnsafeCell::new(Vec::new())));
-            DIRTY.store(true, Ordering::Release);
+            changed();
         }
         let Some(data) = slot.clone() else { return core::ptr::null_mut() };
         if truncate {
             // SAFETY: the lock is held.
             unsafe { (&mut *data.get()).clear() };
-            DIRTY.store(true, Ordering::Release);
+            changed();
         }
         let cookie = Box::into_raw(Box::new(Handle { data: data.clone(), at: 0, stream: 0 }));
         let io = Functions { read, write, seek, close };
@@ -189,7 +202,7 @@ pub fn truncate(stream: *mut c_void, len: i64) -> Option<bool> {
         let data = s.streams.get(&(stream as usize))?;
         // SAFETY: the lock is held.
         unsafe { (&mut *data.get()).resize(len.max(0) as usize, 0) };
-        DIRTY.store(true, Ordering::Release);
+        changed();
         Some(len >= 0)
     })
 }
@@ -222,7 +235,7 @@ unsafe extern "C" fn write(cookie: *mut c_void, from: *const u8, len: usize) -> 
             }
             data[h.at..end].copy_from_slice(core::slice::from_raw_parts(from, len));
             h.at = end;
-            DIRTY.store(true, Ordering::Release);
+            changed();
             len as isize
         }
     })
@@ -262,19 +275,31 @@ unsafe extern "C" fn close(cookie: *mut c_void) -> i32 {
 /// A file's path and contents, or `None` if it was deleted.
 type Snapshot = Vec<(Vec<u8>, Option<Vec<u8>>)>;
 
-fn write_all(path: &[u8], data: &[u8]) -> bool {
+/// `pause_ns` is slept after each chunk, so that the engine's own file requests
+/// get in between.
+fn write_all(path: &[u8], data: &[u8], pause_ns: u64) -> bool {
     // SAFETY: a NUL-terminated path and a buffer of the stated size.
     unsafe {
         let f = fopen(path.as_ptr(), b"wb\0".as_ptr());
         if f.is_null() {
             return false;
         }
-        let n = fwrite(data.as_ptr(), 1, data.len(), f);
+        let mut n = 0;
+        for chunk in data.chunks(0x20000) {
+            let wrote = fwrite(chunk.as_ptr(), 1, chunk.len(), f);
+            n += wrote;
+            if wrote != chunk.len() {
+                break;
+            }
+            if pause_ns != 0 {
+                nxrs_sys::svcSleepThread(pause_ns as i64);
+            }
+        }
         fclose(f) == 0 && n == data.len()
     }
 }
 
-fn store(files: &Snapshot) -> bool {
+fn store(files: &Snapshot, pause_ns: u64) -> bool {
     let mut bases: Vec<&[u8]> = files.iter().map(|(path, _)| base(path)).collect();
     bases.sort();
     bases.dedup();
@@ -292,7 +317,7 @@ fn store(files: &Snapshot) -> bool {
         for (path, data) in group() {
             match data {
                 Some(data) => {
-                    if !write_all(&terminated(path, b".tmp"), data) {
+                    if !write_all(&terminated(path, b".tmp"), data, pause_ns) {
                         return false;
                     }
                 }
@@ -303,7 +328,7 @@ fn store(files: &Snapshot) -> bool {
             }
         }
         list.extend_from_slice(b"end\n");
-        if !write_all(&marker, &list) {
+        if !write_all(&marker, &list, 0) {
             return false;
         }
         // From here on, `recover` can finish the job.
@@ -328,6 +353,10 @@ fn store(files: &Snapshot) -> bool {
 
 /// Writes the RAM copy to the card, if it changed since the last save.
 pub fn save() {
+    save_paced(0);
+}
+
+fn save_paced(pause_ns: u64) {
     SAVING.lock(&crate::HOST, 0);
     // Copy under the lock, so the card gets one moment in time and the engine
     // is not held up by the SD card.
@@ -342,26 +371,42 @@ pub fn save() {
     });
     if let Some(files) = files {
         let size: usize = files.iter().filter_map(|(_, data)| data.as_ref()).map(Vec::len).sum();
-        if store(&files) {
+        if store(&files, pause_ns) {
             crate::log::line(&nxrs::alloc::format!("database saved, {} KiB", size >> 10));
         } else {
-            DIRTY.store(true, Ordering::Release);
+            // Counts as a new change, so the retry waits instead of looping.
+            changed();
             crate::log::line("database save FAILED");
         }
     }
     SAVING.unlock(&crate::HOST, 0);
 }
 
-/// Saves every 30 seconds, for the exits that never reach the end of `main`:
-/// crashes, aborts and power loss.
+/// Saves once the database has been quiet for a while, for the exits that never
+/// reach the end of `main`: crashes, aborts and power loss.
 pub fn start_saver() {
     let started = compat::Host::spawn(
         &crate::HOST,
         0x10000,
-        Box::new(|| loop {
-            // SAFETY: sleeps the calling thread.
-            unsafe { nxrs_sys::svcSleepThread(30_000_000_000) };
-            save();
+        Box::new(|| {
+            // When the saver first saw the changes that are not on the card yet.
+            let mut since = None;
+            loop {
+                // SAFETY: sleeps the calling thread.
+                unsafe { nxrs_sys::svcSleepThread(1_000_000_000) };
+                if !DIRTY.load(Ordering::Acquire) {
+                    since = None;
+                    continue;
+                }
+                let now = compat::Host::monotonic_ns(&crate::HOST);
+                let first = *since.get_or_insert(now);
+                let quiet = now.saturating_sub(CHANGED_NS.load(Ordering::Relaxed)) >= QUIET_NS;
+                if quiet || now - first >= MAX_WAIT_NS {
+                    // 2 ms between chunks; the save on exit does not pause.
+                    save_paced(2_000_000);
+                    since = None;
+                }
+            }
         }),
     );
     if !started {

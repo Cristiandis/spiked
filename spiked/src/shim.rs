@@ -12,6 +12,8 @@ mod c {
     unsafe extern "C" {
         pub fn fopen(path: *const u8, mode: *const c_char) -> *mut c_void;
         pub fn fmemopen(buf: *mut c_void, size: usize, mode: *const c_char) -> *mut c_void;
+        pub fn fwrite(p: *const u8, size: usize, n: usize, f: *mut c_void) -> usize;
+        pub fn fseek(f: *mut c_void, off: i64, whence: i32) -> i32;
         pub fn vsnprintf(s: *mut u8, n: usize, fmt: *const c_char, ap: *mut c_void) -> i32;
         pub fn vsprintf(s: *mut u8, fmt: *const c_char, ap: *mut c_void) -> i32;
         #[link_name = "__errno"]
@@ -175,6 +177,25 @@ fn maps_snapshot() -> &'static [u8] {
     unsafe { core::slice::from_raw_parts(leaked.as_ptr(), leaked.len()) }
 }
 
+/// `/proc/meminfo` with the arena's real numbers. Every number has the width it
+/// has in `PROC_MEMINFO`, so the size reported by `stat` stays right.
+unsafe fn open_meminfo() -> *mut c_void {
+    let (total, free) = crate::selftest::memory().unwrap_or((0, 0));
+    let (total, free) = (total >> 10, free >> 10);
+    let text = nxrs::alloc::format!(
+        "MemTotal:       {total:8} kB\nMemFree:        {free:8} kB\nMemAvailable:   {free:8} kB\nBuffers:               0 kB\nCached:                0 kB\nSwapCached:            0 kB\nActive:                0 kB\nInactive:              0 kB\nSwapTotal:             0 kB\nSwapFree:              0 kB\n"
+    );
+    // SAFETY: with no buffer, the stream owns one and frees it on close.
+    unsafe {
+        let file = c::fmemopen(core::ptr::null_mut(), text.len(), c"w+".as_ptr());
+        if !file.is_null() {
+            c::fwrite(text.as_ptr().cast(), 1, text.len(), file);
+            c::fseek(file, 0, 0);
+        }
+        file
+    }
+}
+
 pub(crate) unsafe fn open_procfs(path: &[u8], mode: *const c_char) -> Option<*mut c_void> {
     let data: &'static [u8] = if is_maps_path(path) { maps_snapshot() } else { procfs_data(path)? };
     if mode.is_null() {
@@ -188,7 +209,11 @@ pub(crate) unsafe fn open_procfs(path: &[u8], mode: *const c_char) -> Option<*mu
         return Some(core::ptr::null_mut());
     }
     let file = unsafe {
-        c::fmemopen(data.as_ptr().cast_mut().cast(), data.len(), mode)
+        if path == b"/proc/meminfo" {
+            open_meminfo()
+        } else {
+            c::fmemopen(data.as_ptr().cast_mut().cast(), data.len(), mode)
+        }
     };
     if file.is_null() {
         set_bionic_errno(12); // ENOMEM
