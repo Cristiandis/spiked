@@ -26,6 +26,22 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           VERSION_CODE: ${{ inputs.version_code }}
           COMPAT: ${{ inputs.compat }}
+      - name: Sign lock files
+        env:
+          LOCK_SIGNING_KEY: ${{ secrets.LOCK_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$LOCK_SIGNING_KEY" ]]; then
+            echo "LOCK_SIGNING_KEY secret is not set" >&2
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/lock-key.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$LOCK_SIGNING_KEY" > "$key"
+          for lock in lock/compat-*.json; do
+            openssl pkeyutl -sign -rawin -inkey "$key" -in "$lock" -out "$lock.sig"
+          done
       - run: |
           git add lock
           git diff --cached --quiet && exit 0
