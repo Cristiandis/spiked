@@ -2,78 +2,85 @@
 
 # spiked
 
-Runs the Android Roblox client (arm64) on a Switch with Atmosphère. Written in
-Rust. It borrows the approach from
-[Mocktail](https://github.com/komaruworld/mocktail), which does the same thing
-on Linux.
+Runs the Android Roblox client (arm64) on a Nintendo Switch with Atmosphère.
 
-It maps and patches `libroblox.so`, runs its constructors and `JNI_OnLoad`, and
-implements the system calls, file system, network, graphics and JNI glue the
-client needs. Anything not implemented yet is stubbed and logs its name.
-
-The built NRO can be shared. Roblox's own files are not part of this project.
+> [!WARNING]
+> **Use spiked entirely at your own risk.**
+>
+> - **Your Roblox account may be banned or restricted.** Roblox does not support this way of running its client. Do not use an account you can't afford to lose.
+> - **Your console may be banned by Nintendo.** Custom firmware and homebrew carry this risk, including loss of online services.
+> - **Not affiliated with, endorsed by, or supported by Roblox Corporation or Nintendo.** Their names and trademarks belong to their owners.
+> - **This is experimental software.** It can crash, freeze, stop working after any update, or lose data. There is no warranty.
+> - **Roblox files come from a third-party mirror**, not from Roblox. They are checked against hashes in a signed lock file, which confirms they match the pinned files, not that Roblox distributed or approved them.
+>
+> Please don't contact Roblox or Nintendo support about problems with spiked.
 
 ## What you need
 
-- A Switch with Atmosphère.
-- devkitPro with `cargo-nx` installed.
-- A Vulkan SDK at `~/mesa-switch/switch/stage-vk`. Stock NVK reports no ETC2
-  support. Apply `patches/mesa-switch-etc2.patch` to mesa-switch and rebuild
-  it before building this project.
+- A Nintendo Switch running Atmosphère.
+- An internet connection.
+- About 400 MB of free space on the SD card.
 
 ## Install
 
-### Automatic install
+1. Get `spiked.nro` from this repository's Releases page, or [build it yourself](#building-from-source).
+2. Copy it to `sdmc:/switch/spiked/`.
+3. Open hbmenu by holding **R** while launching an installed game. Album (applet) mode does not have enough memory.
+4. Start spiked. On first launch it downloads Roblox (about 155 MB), verifies it and installs it. Keep the console charged and don't close the app while it works.
 
-Put `spiked.nro` in `sdmc:/switch/spiked/` and start it. It downloads the
-Roblox build named in the signed `lock/compat-1.json`, checks it and unpacks
-it. When the lock changes, the next start replaces everything in that folder
-except `auth-cookie.txt` and `.nro` files.
+## Updates
 
-### Building
+spiked checks for a new pinned Roblox version each time it starts. If the check fails, it starts the version you already have.
 
-Building needs the signing public key in `lock/public.key` (32 raw bytes).
+> [!CAUTION]
+> Installing or updating Roblox **deletes everything in `sdmc:/switch/spiked/`** except `auth-cookie.txt` and `.nro` files. This includes the `files/` folder. Back up anything you want to keep, and don't store other files there.
+
+A new Roblox version may also need a new `spiked.nro`.
+
+## Protect your account
+
+`auth-cookie.txt` keeps you signed in. **Anyone who has it can access your account.** Never share it, upload it, or include it in a bug report.
+
+Only use builds of spiked from a source you trust. A modified NRO could steal your login.
+
+## Troubleshooting
+
+All files are in `sdmc:/switch/spiked/`.
+
+| File            | What it contains                                                                                  |
+| --------------- | ------------------------------------------------------------------------------------------------- |
+| `progress.txt`  | Main log. The last lines show where it stopped.                                                   |
+| `crash.txt`     | Fault address (offset into `libroblox.so`), registers and call chain.                             |
+| `heartbeat.txt` | Main loop progress, frames shown, bytes received and thread positions, written every two seconds. |
+
+After a freeze, wait at least 30 seconds before closing the app so the details get written. Check logs for personal information before sharing them.
+
+## How it works
+
+spiked is written in Rust and borrows its approach from [Mocktail](https://github.com/komaruworld/mocktail), which does the same on Linux. It maps and patches `libroblox.so`, runs its constructors and `JNI_OnLoad`, and implements the system calls, file system, networking, graphics and JNI glue the client needs.
+
+Files, locks, time, `dlopen` and related functions, and basic NDK calls are implemented. Socket support is partial. Some functions are still stubs that log their name when called.
+
+## Building from source
+
+You only need this section if you want to compile spiked yourself.
+
+### Requirements
+
+- devkitPro, the Rust toolchain in `rust-toolchain.toml`, and `cargo-nxrs`.
+- A Vulkan SDK (for example at `~/mesa-switch/switch/stage-vk`). Stock NVK reports no ETC2 support, so apply `patches/mesa-switch-etc2.patch` to mesa-switch and rebuild it first.
+- The lock signing public key in `lock/public.key` (32 raw bytes).
+
+### Build
 
     cargo nxrs doctor
     NVK_SDK=/path/to/your/vulkan/sdk cargo nxrs run spiked --icon spiked/icon.jpg
 
-### Launching
+If you maintain a fork, use your own signing key, sign your own lock file and point `LOCK_URL` in `spiked/src/update.rs` to your repository.
 
-Launch from hbmenu by holding R while opening a game. Album (applet) mode
-    does not have enough memory.
+### Tests
 
-## Where things get logged
-
-Everything goes to `sdmc:/switch/spiked/progress.txt`. Constructors, JNI
-lookups, missing imports, and what the library prints. If it stops, the last
-lines say where. The console also prints a status line every five seconds.
-
-If it crashes, `crash.txt` has the faulting address as an offset into
-`libroblox.so`, the registers, and the call chain.
-
-`heartbeat.txt` is written every two seconds by a separate thread: main loop
-progress, frames shown, bytes received, and where each thread is when things
-stop. Wait at least 30 seconds after a freeze before closing the app so the
-dump is written.
-
-## What works and what does not
-
-Real implementations: files, locks, time, `dlopen` and friends, basic NDK
-calls, sockets to some extent.
-
-Some parts are still stubbed and log their name when called.
-
-## Limits
-
-- Not affiliated with Roblox. Using it could get your account banned.
-- Custom firmware carries a risk of a console ban from Nintendo.
-- Roblox binaries and assets are not part of this project. The app
-  downloads them from another source on first start.
-
-## Build and test
-
-`cargo test` runs on a PC. It needs `gcc-aarch64-linux-gnu` and `lld`. The
-syscall test only runs on arm64; under qemu:
+`cargo test` runs on a PC and needs `gcc-aarch64-linux-gnu` and `lld`. The syscall test only runs on arm64. Under qemu:
 
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu" \
@@ -82,9 +89,7 @@ syscall test only runs on arm64; under qemu:
 
 ## AI usage
 
-Parts of the code, comments, and documentation were written or edited with
-the help of AI coding assistants. The author reviews and tests the changes,
-but AI can make mistakes. Use this project at your own risk.
+Parts of the code, comments and documentation were written or edited with the help of AI coding assistants. The author reviews and tests the changes, but AI can make mistakes.
 
 ## License
 
