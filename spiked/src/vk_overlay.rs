@@ -1,10 +1,11 @@
-//! The Vulkan twin of `overlay::draw`: copies the CPU frame into the swapchain
-//! image just before it is presented.
+//! Draws the UI frame into the swapchain image with the GPU just before it is
+//! presented.
 use core::cell::UnsafeCell;
 use core::ffi::{CStr, c_char, c_void};
 use core::ptr::{null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering::*};
 use nxrs::alloc::{format, vec::Vec};
+use nxrs_gui::{VkRenderer, VkTarget};
 
 use crate::overlay;
 
@@ -15,15 +16,7 @@ unsafe extern "C" {
     fn vkGetDeviceProcAddr(device: Handle, name: *const c_char) -> usize;
 }
 
-const SOURCE: (usize, usize) = (1280, 720);
-const PRESENT_SRC: u32 = 1_000_001_002;
-const TRANSFER_DST: u32 = 7;
 const ALL_COMMANDS: u32 = 0x10000;
-const STAGE_TRANSFER: u32 = 0x1000;
-const BOTTOM_OF_PIPE: u32 = 0x2000;
-const ACCESS_TRANSFER_WRITE: u32 = 0x1000;
-const ACCESS_MEMORY_WRITE: u32 = 0x10000;
-
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SwapchainInfo {
@@ -88,34 +81,6 @@ struct SmallInfo {
 }
 
 #[repr(C)]
-struct BufferInfo {
-    kind: u32,
-    next: *const c_void,
-    flags: u32,
-    size: u64,
-    usage: u32,
-    sharing: u32,
-    family_count: u32,
-    families: *const u32,
-}
-
-#[repr(C)]
-#[derive(Default)]
-struct Requirements {
-    size: u64,
-    alignment: u64,
-    types: u32,
-}
-
-#[repr(C)]
-struct AllocateInfo {
-    kind: u32,
-    next: *const c_void,
-    size: u64,
-    memory_type: u32,
-}
-
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct MemoryType {
     flags: u32,
@@ -152,41 +117,6 @@ struct BeginInfo {
     next: *const c_void,
     flags: u32,
     inheritance: *const c_void,
-}
-
-#[repr(C)]
-struct ImageBarrier {
-    kind: u32,
-    next: *const c_void,
-    source_access: u32,
-    target_access: u32,
-    old_layout: u32,
-    new_layout: u32,
-    source_family: u32,
-    target_family: u32,
-    image: u64,
-    aspect: u32,
-    base_mip: u32,
-    mips: u32,
-    base_layer: u32,
-    layers: u32,
-}
-
-#[repr(C)]
-struct CopyRegion {
-    offset: u64,
-    row_length: u32,
-    image_height: u32,
-    aspect: u32,
-    mip: u32,
-    base_layer: u32,
-    layers: u32,
-    x: i32,
-    y: i32,
-    z: i32,
-    width: u32,
-    height: u32,
-    depth: u32,
 }
 
 #[repr(C)]
@@ -233,8 +163,6 @@ device_functions! {
     allocate_commands = c"vkAllocateCommandBuffers": fn(Handle, *const CommandAllocateInfo, *mut Handle) -> i32;
     begin = c"vkBeginCommandBuffer": fn(Handle, *const BeginInfo) -> i32;
     end = c"vkEndCommandBuffer": fn(Handle) -> i32;
-    barrier = c"vkCmdPipelineBarrier": fn(Handle, u32, u32, u32, u32, *const c_void, u32, *const c_void, u32, *const ImageBarrier);
-    copy = c"vkCmdCopyBufferToImage": fn(Handle, u64, u64, u32, u32, *const CopyRegion);
     submit = c"vkQueueSubmit": fn(Handle, u32, *const SubmitInfo, u64) -> i32;
     create_fence = c"vkCreateFence": fn(Handle, *const SmallInfo, *const c_void, *mut u64) -> i32;
     destroy_fence = c"vkDestroyFence": fn(Handle, u64, *const c_void);
@@ -242,18 +170,10 @@ device_functions! {
     reset_fences = c"vkResetFences": fn(Handle, u32, *const u64) -> i32;
     create_semaphore = c"vkCreateSemaphore": fn(Handle, *const SmallInfo, *const c_void, *mut u64) -> i32;
     destroy_semaphore = c"vkDestroySemaphore": fn(Handle, u64, *const c_void);
-    create_buffer = c"vkCreateBuffer": fn(Handle, *const BufferInfo, *const c_void, *mut u64) -> i32;
-    destroy_buffer = c"vkDestroyBuffer": fn(Handle, u64, *const c_void);
-    buffer_requirements = c"vkGetBufferMemoryRequirements": fn(Handle, u64, *mut Requirements);
-    allocate_memory = c"vkAllocateMemory": fn(Handle, *const AllocateInfo, *const c_void, *mut u64) -> i32;
-    free_memory = c"vkFreeMemory": fn(Handle, u64, *const c_void);
-    bind_buffer = c"vkBindBufferMemory": fn(Handle, u64, u64, u64) -> i32;
-    map = c"vkMapMemory": fn(Handle, u64, u64, u64, u32, *mut *mut c_void) -> i32;
 }
 
 #[derive(Clone, Copy)]
 struct Slot {
-    image: u64,
     command: Handle,
     fence: u64,
     ready: u64,
@@ -262,13 +182,8 @@ struct Slot {
 /// What one swapchain needs. Zero handles are ignored by the destroy calls.
 struct Chain {
     swapchain: u64,
-    width: usize,
-    height: usize,
-    bgra: bool,
     pool: u64,
-    buffer: u64,
-    memory: u64,
-    mapped: *mut u8,
+    renderer: Option<VkRenderer>,
     slots: Vec<Slot>,
     uploaded: u32,
 }
@@ -374,34 +289,15 @@ unsafe fn release(device: &Device, chain: Chain) {
             (vk.destroy_semaphore)(d, slot.ready, null());
         }
         (vk.destroy_pool)(d, chain.pool, null());
-        (vk.destroy_buffer)(d, chain.buffer, null());
-        (vk.free_memory)(d, chain.memory, null());
+        if let Some(mut renderer) = chain.renderer {
+            renderer.destroy();
+        }
     }
 }
 
 unsafe fn build(device: &Device, swapchain: u64, info: &SwapchainInfo) -> Option<Chain> {
-    // R8G8B8A8 and B8G8R8A8, UNORM or SRGB.
-    let bgra = match info.format {
-        37 | 43 => false,
-        44 | 50 => true,
-        other => {
-            crate::log::line(&format!("vulkan overlay: unsupported swapchain format {other}"));
-            return None;
-        }
-    };
-    let mut chain = Chain {
-        swapchain,
-        width: info.width as usize,
-        height: info.height as usize,
-        bgra,
-        pool: 0,
-        buffer: 0,
-        memory: 0,
-        mapped: null_mut(),
-        slots: Vec::new(),
-        uploaded: 0,
-    };
-    if unsafe { fill(device, &mut chain) } {
+    let mut chain = Chain { swapchain, pool: 0, renderer: None, slots: Vec::new(), uploaded: 0 };
+    if unsafe { fill(device, &mut chain, info) } {
         Some(chain)
     } else {
         unsafe { release(device, chain) };
@@ -409,7 +305,7 @@ unsafe fn build(device: &Device, swapchain: u64, info: &SwapchainInfo) -> Option
     }
 }
 
-unsafe fn fill(device: &Device, chain: &mut Chain) -> bool {
+unsafe fn fill(device: &Device, chain: &mut Chain, info: &SwapchainInfo) -> bool {
     let (d, vk) = (device.handle, &device.vk);
     unsafe {
         let mut count = 0;
@@ -426,24 +322,21 @@ unsafe fn fill(device: &Device, chain: &mut Chain) -> bool {
         if (vk.create_pool)(d, &pool, null(), &mut chain.pool) != 0 {
             return false;
         }
-        let size = (chain.width * chain.height * 4) as u64;
-        let buffer = BufferInfo { kind: 12, next: null(), flags: 0, size, usage: 1, sharing: 0, family_count: 0, families: null() };
-        if (vk.create_buffer)(d, &buffer, null(), &mut chain.buffer) != 0 {
+        let target = VkTarget {
+            device: d,
+            get_proc: vkGetDeviceProcAddr,
+            host_memory_type: device.memory_type,
+            format: info.format,
+            width: info.width,
+            height: info.height,
+            images: &images,
+        };
+        chain.renderer = VkRenderer::new(&target);
+        if chain.renderer.is_none() {
             return false;
         }
-        let mut needs = Requirements::default();
-        (vk.buffer_requirements)(d, chain.buffer, &mut needs);
-        let allocate = AllocateInfo { kind: 5, next: null(), size: needs.size, memory_type: device.memory_type };
-        let mut mapped = null_mut();
-        if (vk.allocate_memory)(d, &allocate, null(), &mut chain.memory) != 0
-            || (vk.bind_buffer)(d, chain.buffer, chain.memory, 0) != 0
-            || (vk.map)(d, chain.memory, 0, size, 0, &mut mapped) != 0
-        {
-            return false;
-        }
-        chain.mapped = mapped.cast();
-        for image in images {
-            let mut slot = Slot { image, command: null_mut(), fence: 0, ready: 0 };
+        for _ in &images {
+            let mut slot = Slot { command: null_mut(), fence: 0, ready: 0 };
             let commands = CommandAllocateInfo { kind: 40, next: null(), pool: chain.pool, level: 0, count: 1 };
             // Fences start signalled so the first wait returns.
             let fence = SmallInfo { kind: 8, next: null(), flags: 1, family: 0 };
@@ -464,7 +357,7 @@ unsafe extern "C" fn create_swapchain(device: Handle, info: *const SwapchainInfo
     let Some(vk) = (unsafe { Functions::load(device) }) else { return -3; };
     let original = unsafe { &*info };
     let mut wanted = *original;
-    wanted.usage |= 2; // TRANSFER_DST
+    wanted.usage |= 0x10; // COLOR_ATTACHMENT
     with_state(|state| {
         let ours = state.device.filter(|d| d.handle == device);
         if let (Some(ours), Some(old)) = (ours, state.chain.take()) {
@@ -472,7 +365,7 @@ unsafe extern "C" fn create_swapchain(device: Handle, info: *const SwapchainInfo
         }
         let result = unsafe { (vk.create_swapchain)(device, &wanted, allocator, out) };
         if result != 0 {
-            crate::log::line(&format!("vulkan overlay: swapchain with TRANSFER_DST failed: {result}"));
+            crate::log::line(&format!("vulkan overlay: swapchain with COLOR_ATTACHMENT failed: {result}"));
             return unsafe { (vk.create_swapchain)(device, original, allocator, out) };
         }
         if let Some(ours) = ours {
@@ -513,43 +406,21 @@ unsafe extern "C" fn destroy_device(device: Handle, allocator: *const c_void) {
     }
 }
 
-/// Scales the 1280x720 RGBA frame to the swapchain's size and channel order.
-fn convert(frame: &[u8], out: &mut [u8], width: usize, height: usize, bgra: bool) {
-    if frame.len() < SOURCE.0 * SOURCE.1 * 4 {
-        return;
-    }
-    if (width, height) == SOURCE && !bgra {
-        out.copy_from_slice(&frame[..out.len()]);
-        return;
-    }
-    for (y, row) in out.chunks_exact_mut(width * 4).take(height).enumerate() {
-        let line = &frame[y * SOURCE.1 / height * SOURCE.0 * 4..];
-        for (x, pixel) in row.chunks_exact_mut(4).enumerate() {
-            let at = x * SOURCE.0 / width * 4;
-            pixel.copy_from_slice(&line[at..at + 4]);
-            if bgra {
-                pixel.swap(0, 2);
-            }
-        }
-    }
-}
-
-/// Records and submits the copy. Returns the semaphore the present must wait on.
+/// Records and submits the draw. Returns the semaphore the present must wait on.
 unsafe fn compose(device: &Device, chain: &mut Chain, queue: Handle, info: &PresentInfo) -> Option<u64> {
     let (d, vk) = (device.handle, &device.vk);
     let index = unsafe { *info.indices } as usize;
     let slot = *chain.slots.get(index)?;
+    let renderer = chain.renderer.as_mut()?;
 
     // If the app thread is writing, the previous frame stays.
-    let (mapped, width, height, bgra) = (chain.mapped, chain.width, chain.height, chain.bgra);
     let slots = &chain.slots;
-    let newer = overlay::with_newer_frame(chain.uploaded, |frame| {
-        // Every earlier copy must have finished reading the buffer.
+    let newer = overlay::with_newer_frame(chain.uploaded, |mesh| {
+        // Every earlier draw must have finished reading the buffers.
         for slot in slots {
             unsafe { (vk.wait_fences)(d, 1, &slot.fence, 1, u64::MAX) };
         }
-        let out = unsafe { core::slice::from_raw_parts_mut(mapped, width * height * 4) };
-        convert(frame, out, width, height, bgra);
+        unsafe { renderer.upload(mesh) };
     });
     if let Some(version) = newer {
         chain.uploaded = version;
@@ -566,44 +437,7 @@ unsafe fn compose(device: &Device, chain: &mut Chain, queue: Handle, info: &Pres
         if (vk.begin)(slot.command, &begin) != 0 {
             return None;
         }
-        let mut barrier = ImageBarrier {
-            kind: 45,
-            next: null(),
-            source_access: ACCESS_MEMORY_WRITE,
-            target_access: ACCESS_TRANSFER_WRITE,
-            old_layout: PRESENT_SRC,
-            new_layout: TRANSFER_DST,
-            source_family: u32::MAX,
-            target_family: u32::MAX,
-            image: slot.image,
-            aspect: 1,
-            base_mip: 0,
-            mips: 1,
-            base_layer: 0,
-            layers: 1,
-        };
-        (vk.barrier)(slot.command, ALL_COMMANDS, STAGE_TRANSFER, 0, 0, null(), 0, null(), 1, &barrier);
-        let region = CopyRegion {
-            offset: 0,
-            row_length: 0,
-            image_height: 0,
-            aspect: 1,
-            mip: 0,
-            base_layer: 0,
-            layers: 1,
-            x: 0,
-            y: 0,
-            z: 0,
-            width: width as u32,
-            height: height as u32,
-            depth: 1,
-        };
-        (vk.copy)(slot.command, chain.buffer, slot.image, TRANSFER_DST, 1, &region);
-        barrier.source_access = ACCESS_TRANSFER_WRITE;
-        barrier.target_access = 0;
-        barrier.old_layout = TRANSFER_DST;
-        barrier.new_layout = PRESENT_SRC;
-        (vk.barrier)(slot.command, STAGE_TRANSFER, BOTTOM_OF_PIPE, 0, 0, null(), 0, null(), 1, &barrier);
+        renderer.record(slot.command, index);
         if (vk.end)(slot.command) != 0 {
             return None;
         }

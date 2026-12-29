@@ -1,7 +1,8 @@
 //! Public, private and friends' servers over the Switch `ssl` service.
 //! Requests run on a worker thread so the screen never blocks.
 use core::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
-use nxrs::alloc::{alloc::{alloc_zeroed, Layout}, boxed::Box, ffi::CString, format, string::String, vec::Vec};
+use nxrs::alloc::{alloc::{alloc_zeroed, Layout}, boxed::Box, ffi::CString, format, string::String, vec, vec::Vec, collections::BTreeMap};
+use nxrs_gui::Image;
 use nxrs::ssl::Ssl;
 use nxrs::thread::Thread;
 use nxrs_sys as sys;
@@ -14,8 +15,10 @@ const GAMES: &core::ffi::CStr = c"games.roblox.com";
 const FRIENDS: &core::ffi::CStr = c"friends.roblox.com";
 const PRESENCE: &core::ffi::CStr = c"presence.roblox.com";
 const USERS: &core::ffi::CStr = c"users.roblox.com";
+const THUMBNAILS: &core::ffi::CStr = c"thumbnails.roblox.com";
 const MAX_REPLY: usize = 512 * 1024;
 
+#[derive(Clone)]
 pub enum Join {
     Instance(String),
     AccessCode(String),
@@ -24,9 +27,15 @@ pub enum Join {
 
 pub struct Server {
     pub title: String,
-    pub detail: String,
+    pub playing: u32,
+    /// 0 when unknown.
+    pub capacity: u32,
     /// `None` when the server is full.
     pub join: Option<Join>,
+    /// 0 when unknown.
+    pub ping: u32,
+    /// One token per player, for the avatar pictures.
+    pub tokens: Vec<String>,
 }
 
 pub struct Listing {
@@ -41,10 +50,18 @@ pub enum Source {
     Private,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum Sort {
+    Recommended,
+    Ping,
+    Most,
+    Fewest,
+}
+
 #[derive(Clone, Copy)]
 pub struct Filter {
     pub source: Source,
-    pub ascending: bool,
+    pub sort: Sort,
     pub hide_full: bool,
 }
 
@@ -66,6 +83,8 @@ pub struct Reply {
 // One slot each way. A newer value replaces an unread one.
 static JOB: AtomicPtr<Job> = AtomicPtr::new(core::ptr::null_mut());
 static REPLY: AtomicPtr<Reply> = AtomicPtr::new(core::ptr::null_mut());
+static AVATAR: AtomicPtr<(String, Image)> = AtomicPtr::new(core::ptr::null_mut());
+static WANT: AtomicPtr<Vec<String>> = AtomicPtr::new(core::ptr::null_mut());
 static STARTED: AtomicBool = AtomicBool::new(false);
 const STACK: usize = 256 * 1024;
 
@@ -95,7 +114,8 @@ fn start_worker() -> bool {
     }
     // SAFETY: freshly allocated, `STACK` bytes, used by this thread only.
     let stack = unsafe { core::slice::from_raw_parts_mut(memory, STACK) };
-    match Thread::spawn(stack, worker) {
+    // Away from the UI thread's core, at the lowest time-sliced priority.
+    match Thread::spawn_with(stack, worker, 0x3B, 2) {
         Ok(thread) => {
             // Dropping it would wait for a loop that never ends.
             core::mem::forget(thread);
@@ -108,14 +128,22 @@ fn start_worker() -> bool {
 
 fn worker() {
     let mut api = Api { csrf: None };
+    let mut cache = BTreeMap::new();
     loop {
         match take(&JOB) {
             Some(mut job) => {
                 let result = api.load(&mut job);
                 put(&REPLY, Reply { generation: job.generation, place: job.place, result });
             }
-            // SAFETY: sleeps the calling thread.
-            None => unsafe { sys::svcSleepThread(16_000_000) },
+            None => match take(&WANT) {
+                Some(tokens) => {
+                    if let Err(why) = api.avatars(&tokens, &mut cache) {
+                        crate::log::line(&format!("avatars: {why}"));
+                    }
+                }
+                // SAFETY: sleeps the calling thread.
+                None => unsafe { sys::svcSleepThread(16_000_000) },
+            },
         }
     }
 }
@@ -126,6 +154,57 @@ pub fn request(job: Job) -> bool {
         put(&JOB, job);
     }
     started
+}
+
+/// Asks for pictures. A newer request replaces the one in progress.
+pub fn want(tokens: Vec<String>) {
+    put(&WANT, tokens);
+}
+
+pub fn poll_avatar() -> Option<(String, Image)> {
+    take(&AVATAR)
+}
+
+fn job_waiting() -> bool {
+    !JOB.load(Ordering::Acquire).is_null() || !WANT.load(Ordering::Acquire).is_null()
+}
+
+/// Waits for the screen to take the last picture. A new job cancels the wait.
+fn send_avatar(token: &str, image: &Image) {
+    while !job_waiting() {
+        if AVATAR.load(Ordering::Acquire).is_null() {
+            put(&AVATAR, (String::from(token), image.clone()));
+            break;
+        }
+        // SAFETY: sleeps the calling thread.
+        unsafe { sys::svcSleepThread(4_000_000) };
+    }
+}
+
+/// Downloads one thumbnail and decodes it.
+fn picture(url: &str) -> Option<Image> {
+    let rest = url.strip_prefix("https://")?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    if !host.ends_with(".rbxcdn.com") {
+        return None;
+    }
+    let raw = get_public(&CString::new(host).ok()?, path, 64 * 1024).ok()?;
+    let (status, png) = reply::parse(&raw).ok()?;
+    if status != 200 {
+        return None;
+    }
+    let header = minipng::decode_png_header(&png).ok()?;
+    // Bounds the buffer in case the server sends something else.
+    if header.width() > 150 || header.height() > 150 {
+        return None;
+    }
+    let size = header.required_bytes_rgba8bpc();
+    let mut buffer = vec![0; size];
+    let mut data = minipng::decode_png(&png, &mut buffer).ok()?;
+    data.convert_to_rgba8bpc().ok()?;
+    let (width, height) = (header.width(), header.height());
+    let pixels = data.pixels().get(..width as usize * height as usize * 4)?.to_vec();
+    Image::new(width, height, pixels)
 }
 
 pub fn poll() -> Option<Reply> {
@@ -289,6 +368,45 @@ struct Api {
 }
 
 impl Api {
+    fn avatars(&mut self, tokens: &[String], cache: &mut BTreeMap<String, Image>) -> Result<(), String> {
+        if cache.len() > 256 {
+            cache.clear();
+        }
+        let mut missing = Vec::new();
+        for token in tokens {
+            match cache.get(token) {
+                Some(image) => send_avatar(token, image),
+                None => missing.push(token),
+            }
+        }
+        for chunk in missing.chunks(40) {
+            if job_waiting() {
+                break;
+            }
+            let body: Vec<Value> = chunk
+                .iter()
+                .map(|token| serde_json::json!({
+                    "requestId": token, "token": token, "type": "AvatarHeadShot",
+                    "size": "48x48", "format": "Png", "isCircular": true,
+                }))
+                .collect();
+            let json = self.json(THUMBNAILS, "/v1/batch", Some(Value::Array(body)))?;
+            for item in list(&json["data"])? {
+                if job_waiting() {
+                    break;
+                }
+                // Pictures still being rendered are skipped; Refresh asks again.
+                if let (Some(token), Some(url)) = (item["requestId"].as_str(), item["imageUrl"].as_str())
+                    && let Some(image) = picture(url)
+                {
+                    cache.insert(token.into(), image.clone());
+                    send_avatar(token, &image);
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Sends a request and parses the JSON of a 200 reply.
     fn json(&mut self, host: &core::ffi::CStr, path: &str, body: Option<Value>) -> Result<Value, String> {
         let body = body.map(|body| body.to_string());
@@ -321,14 +439,19 @@ impl Api {
             let json = self.json(GAMES, &format!("/v1/games?universeIds={}", job.universe), None)?;
             job.place = json["data"][0]["rootPlaceId"].as_i64().filter(|id| *id > 0).ok_or("Could not find this experience")?;
         }
-        let order = if job.filter.ascending { "Asc" } else { "Desc" };
+        let order = match job.filter.sort {
+            Sort::Recommended => "Desc&orderBy=Recommended",
+            Sort::Ping => "Desc&orderBy=BestLatency",
+            Sort::Most => "Desc",
+            Sort::Fewest => "Asc",
+        };
         let mut path = match job.filter.source {
             Source::Friends => return self.friends(job),
             Source::Public => format!(
-                "/v1/games/{}/servers/Public?sortOrder={order}&excludeFullGames={}&limit=25",
+                "/v2/games/{}/servers/Public?sortOrder={order}&excludeFullGames={}",
                 job.place, job.filter.hide_full
             ),
-            Source::Private => format!("/v1/games/{}/private-servers?sortOrder={order}&limit=25", job.place),
+            Source::Private => format!("/v1/games/{}/private-servers?sortOrder=Desc&limit=25", job.place),
         };
         if let Some(cursor) = &job.cursor {
             path.push_str("&cursor=");
@@ -366,7 +489,10 @@ impl Api {
                 let id = user["id"].as_u64()?;
                 Some(Server {
                     title: user["displayName"].as_str().unwrap_or("Friend").into(),
-                    detail: "Join friend".into(),
+                    playing: 1,
+                    capacity: 0,
+                    ping: 0,
+                    tokens: Vec::new(),
                     join: Some(Join::Follow(id)),
                 })
             })
@@ -418,11 +544,16 @@ fn server_row(server: &Value, filter: Filter) -> Option<Server> {
     if full && filter.hide_full {
         return None;
     }
-    let count = format!("{playing} / {capacity} players{}", if full { " (full)" } else { "" });
-    let (title, detail) = if private {
-        (server["name"].as_str().unwrap_or("Private server").into(), count)
+    let title = if private {
+        server["name"].as_str().unwrap_or("Private server").into()
     } else {
-        (count, server["ping"].as_u64().map_or_else(|| "ping unknown".into(), |ping| format!("{ping} ms")))
+        // Like the site: "ID: 1c6a-49d8".
+        let id = server["id"].as_str().unwrap_or("");
+        format!("ID: {}-{}", id.get(..4).unwrap_or(""), id.get(9..13).unwrap_or(""))
     };
-    Some(Server { title, detail, join: (!full).then_some(join) })
+    let ping = server["ping"].as_u64().unwrap_or(0) as u32;
+    let tokens = server["playerTokens"].as_array().map_or_else(Vec::new, |all| {
+        all.iter().take(8).filter_map(safe).collect()
+    });
+    Some(Server { title, playing: playing as u32, capacity: capacity as u32, join: (!full).then_some(join), ping, tokens })
 }

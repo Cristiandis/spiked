@@ -13,6 +13,7 @@ mod browser;
 mod overlay;
 mod route;
 mod screen;
+mod server_page;
 mod servers;
 mod settings;
 mod codemem;
@@ -47,7 +48,6 @@ use nxrs::fs::{FileSystem, OpenMode};
 use nxrs::hid::TouchScreen;
 use nxrs::pad::Pad;
 use nxrs::time::{self, Clock};
-use nxrs_deko3d::Device;
 
 /// Room for stubs that name missing imports.
 const STUBS: usize = 4096 * shim::STUB;
@@ -852,10 +852,6 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut pad = Pad::new_default();
     let touch = TouchScreen::new();
     let _ = writeln!(console, "spiked");
-    match Device::new() {
-        Ok(_) => { let _ = writeln!(console, "deko3d: device created"); }
-        Err(e) => { let _ = writeln!(console, "deko3d error: {e:?}"); }
-    }
     match audio::start_worker() {
         Ok(()) => { let _ = writeln!(console, "audio: AAudio bridge ready"); }
         Err(error) => { log::line(error); let _ = writeln!(console, "audio: {error}"); }
