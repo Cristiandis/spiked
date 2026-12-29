@@ -626,12 +626,29 @@ fn object_method_field(name: &str) -> String {
     normalized_getter_field(name).unwrap_or_else(|| String::from(name))
 }
 
+static APP_VERSION: core::sync::atomic::AtomicPtr<core::ffi::c_char> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+pub fn set_app_version(version: &'static core::ffi::CStr) {
+    APP_VERSION.store(version.as_ptr().cast_mut(), core::sync::atomic::Ordering::Release);
+}
+
+pub fn app_version() -> &'static core::ffi::CStr {
+    let version = APP_VERSION.load(core::sync::atomic::Ordering::Acquire);
+    if version.is_null() {
+        c"0.0.0.0"
+    } else {
+        // SAFETY: only `set_app_version` stores here, from a static string.
+        unsafe { core::ffi::CStr::from_ptr(version) }
+    }
+}
+
 fn make_device_static_params() -> JObject {
     let obj = new_instance("com/roblox/engine/jni/model/DeviceStaticParams");
     for (field, value) in [
         ("osVersion", c"Android 13"),
         ("deviceName", c"Nintendo Switch"),
-        ("appVersion", c"2.750.0.2046"),
+        ("appVersion", app_version()),
         ("manufacturer", c"Nintendo"),
         ("model", c"Nintendo Switch"),
         ("brand", c"Nintendo"),

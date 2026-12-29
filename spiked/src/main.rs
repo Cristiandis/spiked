@@ -32,8 +32,10 @@ mod ramfs;
 mod selftest;
 mod shim;
 mod trace;
+mod update;
 mod vk;
 mod vk_overlay;
+mod zip;
 
 use codemem::CodeMapping;
 use compat::{patch, syscall, thread};
@@ -53,21 +55,14 @@ use nxrs::time::{self, Clock};
 const STUBS: usize = 4096 * shim::STUB;
 const LIB: &[u8] = b"/switch/spiked/libroblox.so";
 
-/// SHA-256 of the only `libroblox.so` this build loads:
-/// 5249f241dcc63dc2ea573355ec3a1526a694a84206d2ab2a39ef489d5e44bf28
-const LIB_SHA256: [u8; 32] = [
-    0x52, 0x49, 0xf2, 0x41, 0xdc, 0xc6, 0x3d, 0xc2, 0xea, 0x57, 0x33, 0x55, 0xec, 0x3a, 0x15, 0x26,
-    0xa6, 0x94, 0xa8, 0x42, 0x06, 0xd2, 0xab, 0x2a, 0x39, 0xef, 0x48, 0x9d, 0x5e, 0x44, 0xbf, 0x28,
-];
-
 /// SHA-256 of the only `client-settings.json` this build accepts:
 /// bea14e1722a97c87041fd8d6dfbda83a02d82fa3939c8e8d762bcefb15e32aff
 /// Merged client-settings overrides passed to nativeInitClientSettings.
 const OVERRIDES: &core::ffi::CStr = c"{\"DFLogAssetProvider\":\"0\",\"DFLogHttpTrace\":\"0\",\"FIntRenderTextureTotalBudgetMB\":\"128\",\"FIntRenderTextureOrphanBudgetMB\":\"8\",\"FIntRenderTextureCompositorBudget\":\"32\",\"FIntTextureCompositorActiveJobs\":\"1\",\"FIntTextureCompositorLowResFactor\":\"2\",\"FIntTextureCompositorMeshCache\":\"16\",\"FFlagUseRuntimeMutexRvHttpClient\":\"False\",\"DFFlagHttpClientSkipRetryForStreamingRequests\":\"True\",\"FFlagLuaAppDefaultHttpRetry\":\"False\",\"FStringGraphicsVulkanShaderMTDenyPattern\":\"4318:.*\"}";
 
 /// Hashes the buffer that gets loaded, so the file cannot be swapped after the check.
-fn verify_library(data: &[u8]) -> Result<(), String> {
-    if integrity::sha256(data) != LIB_SHA256 {
+fn verify_library(data: &[u8], expected: &[u8; 32]) -> Result<(), String> {
+    if integrity::sha256(data) != *expected {
         return Err(String::from("libroblox.so is modified or the wrong version, not loading it"));
     }
     Ok(())
@@ -139,7 +134,7 @@ fn build_init_params() -> jni::JObject {
         ("deviceName", c"Nintendo Switch"),
         ("manufacturer", c"Nintendo"),
         ("osVersion", c"33"),
-        ("appVersion", c"2.750.0.2046"),
+        ("appVersion", jni::app_version()),
         ("country", c"US"),
         ("displayResolution", c"1280x720"),
         ("networkType", c"wifi"),
@@ -194,15 +189,20 @@ fn build_init_params() -> jni::JObject {
     jni::set_object_field(params, "rootView", view);
     for (field, value) in [
         ("baseURL", c"https://www.roblox.com/"),
-        ("userAgent", c"Roblox/2.750.0.2046 (Nintendo Switch; Android 13)"),
         ("buildVariant", c"switch-homebrew"),
         ("fastFlagsJson", c"{}"), ("fastFlags", c"{}"),
         ("appParamsJson", c"{}"), ("appParams", c"{}"),
         ("launchParams", c"{}"), ("assetPath", asset_path()),
         ("packageName", c"com.roblox.client"), ("platformName", c"Android"),
-        ("appVersion", c"2.750.0.2046"), ("deviceName", c"Nintendo Switch"),
+        ("appVersion", jni::app_version()), ("deviceName", c"Nintendo Switch"),
         ("locale", c"en_us"),
     ] { text(params, field, value); }
+    let agent = format!(
+        "Roblox/{} (Nintendo Switch; Android 13)",
+        jni::app_version().to_str().unwrap_or_default()
+    );
+    let agent = CString::new(agent).unwrap_or_default();
+    jni::set_object_field(params, "userAgent", jni::new_utf8(&agent));
     for (field, value) in [("screenWidth", 1280), ("screenHeight", 720),
         ("densityDpi", 240), ("sdkVersion", 33)] { jni::set_int_field_value(params, field, value); }
     for field in ["isTablet", "isPotato", "isVrDevice", "headless", "isHeadless",
@@ -231,7 +231,7 @@ fn build_start_params(init: jni::JObject) -> jni::JObject {
         ("appParams", c"{}"), ("appParamsJson", c"{}"), ("launchParams", c"{}"),
         ("joinData", c"{}"), ("launchMode", c"normal"),
         ("packageName", c"com.roblox.client"), ("platformName", c"Android"),
-        ("appVersion", c"2.750.0.2046"), ("deviceName", c"Nintendo Switch"),
+        ("appVersion", jni::app_version()), ("deviceName", c"Nintendo Switch"),
         ("locale", c"en_us"), ("selectedTheme", jni::theme_name()),
     ] {
         jni::set_object_field(params, field, jni::new_utf8(value));
@@ -456,7 +456,7 @@ extern "C" fn start_library(_: u64) -> u64 {
     );
     setting_string(
         "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetRobloxVersion",
-        c"2.750.0.2046",
+        jni::app_version(),
     );
     setting_string(
         "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetCacheDirectory",
@@ -663,11 +663,11 @@ fn service_game_launch(json: &[u8]) {
     }
 }
 
-fn start(console: &mut Console) -> Result<(), String> {
+fn start(console: &mut Console, lib_sha256: &[u8; 32]) -> Result<(), String> {
     let _ = writeln!(console, "Reading library...");
     console.update();
     let data = read_library()?;
-    verify_library(&data)?;
+    verify_library(&data, lib_sha256)?;
     let elf = Elf::parse(&data).map_err(|e| format!("ELF: {e:?}"))?;
     let size = elf.image_size();
     let scan = elf.scan().map_err(|e| format!("scan: {e:?}"))?;
@@ -852,6 +852,11 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut pad = Pad::new_default();
     let touch = TouchScreen::new();
     let _ = writeln!(console, "spiked");
+    let installed = update::run(&mut console).inspect(|installed| {
+        if let Ok(version) = CString::new(installed.version.as_str()) {
+            jni::set_app_version(nxrs::alloc::boxed::Box::leak(version.into_boxed_c_str()));
+        }
+    });
     match audio::start_worker() {
         Ok(()) => { let _ = writeln!(console, "audio: AAudio bridge ready"); }
         Err(error) => { log::line(error); let _ = writeln!(console, "audio: {error}"); }
@@ -863,7 +868,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     if let Err(e) = selftest::run(&mut console) {
         let _ = writeln!(console, "SELF-TEST ERROR: {e}");
     }
-    if let Err(e) = start(&mut console) {
+    if let Err(e) = installed.and_then(|installed| start(&mut console, &installed.lib_sha256)) {
         let _ = writeln!(console, "ERROR: {e}");
         log::line(&format!("startup error: {e}"));
     }

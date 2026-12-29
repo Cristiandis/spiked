@@ -3,3 +3,4 @@ target/
 *.apk
 *.xapk
 *.apkm
+key.pem

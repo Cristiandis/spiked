@@ -277,7 +277,10 @@ pub fn get_public(host: &core::ffi::CStr, path: &str, limit: usize) -> Result<Ve
     exchange(host, path, None, None, false, limit)
 }
 
-fn exchange(host: &core::ffi::CStr, path: &str, body: Option<&str>, csrf: Option<&str>, signed_in: bool, limit: usize) -> Result<Vec<u8>, String> {
+fn secure<T>(
+    host: &core::ffi::CStr,
+    run: impl FnOnce(&mut nxrs::ssl::Connection<'_>) -> Result<T, String>,
+) -> Result<T, String> {
     let ssl_error = |step: &str, error: nxrs::Error| format!("TLS {step} failed: {error:?}");
     let ssl = Ssl::open(1)
         .map_err(|e| ssl_error("service", e))?
@@ -296,59 +299,140 @@ fn exchange(host: &core::ffi::CStr, path: &str, body: Option<&str>, csrf: Option
         | sys::SslVerifyOption_SslVerifyOption_DateCheck;
     connection.set_verify_option(verify as u32).map_err(|e| ssl_error("verify", e))?;
     connection.do_handshake(&mut []).map_err(|e| ssl_error("handshake", e))?;
+    run(&mut connection)
+}
 
-    let method = if body.is_some() { "POST" } else { "GET" };
-    let name = host.to_str().unwrap_or("");
-    let mut request = format!(
+fn exchange(host: &core::ffi::CStr, path: &str, body: Option<&str>, csrf: Option<&str>, signed_in: bool, limit: usize) -> Result<Vec<u8>, String> {
+    secure(host, |connection| {
+        let ssl_error = |step: &str, error: nxrs::Error| format!("TLS {step} failed: {error:?}");
+        let method = if body.is_some() { "POST" } else { "GET" };
+        let name = host.to_str().unwrap_or("");
+        let mut request = format!(
         "{method} {path} HTTP/1.0\r\nHost: {name}\r\nAccept: application/json\r\nAccept-Encoding: identity\r\nUser-Agent: spiked/0.1\r\nConnection: close\r\n"
-    );
-    let mut cookie = [0u8; 16 * 1024];
-    let length = if signed_in { jni::auth_cookie(&mut cookie) } else { 0 };
-    if let Ok(value) = core::str::from_utf8(&cookie[..length])
-        && !value.is_empty()
-    {
-        request.push_str("Cookie: .ROBLOSECURITY=");
-        request.push_str(value);
+        );
+        let mut cookie = [0u8; 16 * 1024];
+        let length = if signed_in { jni::auth_cookie(&mut cookie) } else { 0 };
+        if let Ok(value) = core::str::from_utf8(&cookie[..length])
+            && !value.is_empty()
+        {
+            request.push_str("Cookie: .ROBLOSECURITY=");
+            request.push_str(value);
+            request.push_str("\r\n");
+        }
+        if let Some(token) = csrf {
+            request.push_str(&format!("x-csrf-token: {token}\r\n"));
+        }
+        if let Some(body) = body {
+            request.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
+        }
         request.push_str("\r\n");
+        request.push_str(body.unwrap_or(""));
+        let mut sent = 0;
+        while sent < request.len() {
+            let n = connection.write(&request.as_bytes()[sent..]).map_err(|e| ssl_error("write", e))?;
+            if n == 0 {
+                return Err("Connection closed while sending".into());
+            }
+            sent += n as usize;
+        }
+
+        let mut reply = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match connection.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => reply.extend_from_slice(&chunk[..n as usize]),
+                // Some servers drop the connection without a TLS close; the JSON parse catches truncation.
+                Err(e) if !reply.is_empty() => {
+                    crate::log::line(&format!("servers: read stopped after {} bytes: {e:?}", reply.len()));
+                    break;
+                }
+                Err(e) => return Err(ssl_error("read", e)),
+            }
+            if reply.len() > limit {
+                return Err("Reply too large".into());
+            }
+            if reply::complete(&reply) {
+                break;
+            }
+        }
+        Ok(reply)
+    })
+}
+
+/// A cookie-less GET that follows redirects between GitHub hosts and streams the body.
+pub fn download(url: &str, sink: &mut dyn FnMut(&[u8]) -> Result<(), String>) -> Result<(), String> {
+    let mut url = String::from(url);
+    for _ in 0..5 {
+        let rest = url.strip_prefix("https://").ok_or("not an HTTPS address")?;
+        let (host, path) = rest.split_at(rest.find('/').ok_or("address has no path")?);
+        if host != "github.com" && !host.ends_with(".githubusercontent.com") {
+            return Err(format!("refusing to download from {host}"));
+        }
+        let request = format!(
+            "GET {path} HTTP/1.0\r\nHost: {host}\r\nAccept-Encoding: identity\r\nUser-Agent: spiked/0.1\r\nConnection: close\r\n\r\n"
+        );
+        let host = CString::new(host).map_err(|_| "bad host")?;
+        let next = secure(&host, |connection| stream(connection, request.as_bytes(), sink))?;
+        match next {
+            Some(location) => url = location,
+            None => return Ok(()),
+        }
     }
-    if let Some(token) = csrf {
-        request.push_str(&format!("x-csrf-token: {token}\r\n"));
-    }
-    if let Some(body) = body {
-        request.push_str(&format!("Content-Type: application/json\r\nContent-Length: {}\r\n", body.len()));
-    }
-    request.push_str("\r\n");
-    request.push_str(body.unwrap_or(""));
+    Err("too many redirects".into())
+}
+
+fn stream(
+    connection: &mut nxrs::ssl::Connection<'_>,
+    request: &[u8],
+    sink: &mut dyn FnMut(&[u8]) -> Result<(), String>,
+) -> Result<Option<String>, String> {
     let mut sent = 0;
     while sent < request.len() {
-        let n = connection.write(&request.as_bytes()[sent..]).map_err(|e| ssl_error("write", e))?;
+        let n = connection.write(&request[sent..]).map_err(|e| format!("TLS write failed: {e:?}"))?;
         if n == 0 {
             return Err("Connection closed while sending".into());
         }
         sent += n as usize;
     }
-
-    let mut reply = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match connection.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => reply.extend_from_slice(&chunk[..n as usize]),
-            // Some servers drop the connection without a TLS close; the JSON parse catches truncation.
-            Err(e) if !reply.is_empty() => {
-                crate::log::line(&format!("servers: read stopped after {} bytes: {e:?}", reply.len()));
-                break;
-            }
-            Err(e) => return Err(ssl_error("read", e)),
+    let mut chunk = vec![0u8; 64 * 1024];
+    let mut head = Vec::new();
+    let end = loop {
+        let n = connection.read(&mut chunk).map_err(|e| format!("TLS read failed: {e:?}"))?;
+        if n == 0 || head.len() > 64 * 1024 {
+            return Err("bad reply headers".into());
         }
-        if reply.len() > limit {
-            return Err("Reply too large".into());
+        head.extend_from_slice(&chunk[..n as usize]);
+        if let Some(at) = head.windows(4).position(|w| w == b"\r\n\r\n") {
+            break at + 4;
         }
-        if reply::complete(&reply) {
-            break;
-        }
+    };
+    let status = head.split(|b| *b == b' ').nth(1).unwrap_or_default();
+    if matches!(status, b"301" | b"302" | b"303" | b"307" | b"308") {
+        return reply::head_value(&head, "location")
+            .map(|location| Some(location.into()))
+            .ok_or_else(|| "redirect without a location".into());
     }
-    Ok(reply)
+    if status != b"200" {
+        return Err(format!("HTTP {}", String::from_utf8_lossy(status)));
+    }
+    let length: usize = reply::head_value(&head, "content-length")
+        .and_then(|n| n.parse().ok())
+        .ok_or("reply has no length")?;
+    let mut received = head.len() - end;
+    sink(&head[end..])?;
+    while received < length {
+        let n = connection.read(&mut chunk).map_err(|e| format!("TLS read failed: {e:?}"))? as usize;
+        if n == 0 {
+            return Err("download cut off".into());
+        }
+        received += n;
+        sink(&chunk[..n])?;
+    }
+    if received != length {
+        return Err("reply longer than announced".into());
+    }
+    Ok(None)
 }
 
 fn encode(value: &str) -> String {

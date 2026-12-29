@@ -11,15 +11,11 @@ It maps and patches `libroblox.so`, runs its constructors and `JNI_OnLoad`, and
 implements the system calls, file system, network, graphics and JNI glue the
 client needs. Anything not implemented yet is stubbed and logs its name.
 
-The built NRO can be shared. Roblox's own files cannot: you still need to get
-`libroblox.so` and the assets from your own APK.
+The built NRO can be shared. Roblox's own files are not part of this project.
 
 ## What you need
 
 - A Switch with Atmosphère.
-- Your own copy of the Roblox Android APK. This project does not ship any
-  Roblox files. You extract `libroblox.so` and the `assets` folder from your
-  own APK.
 - devkitPro with `cargo-nx` installed.
 - A Vulkan SDK at `~/mesa-switch/switch/stage-vk`. Stock NVK reports no ETC2
   support. Apply `patches/mesa-switch-etc2.patch` to mesa-switch and rebuild
@@ -27,49 +23,23 @@ The built NRO can be shared. Roblox's own files cannot: you still need to get
 
 ## Install
 
-### Use the helper (easy way)
+### Automatic install
 
-The `helper` crate (`spiked-prep`) is a PC app that prepares the SD card
-folder for you. Prebuilt versions are on the Releases page: an AppImage for
-Linux, a zip for Windows, and builds for Intel and Apple Silicon Macs. Or
-build and run it on a PC:
+Put `spiked.nro` in `sdmc:/switch/spiked/` and start it. It downloads the
+Roblox build named in the signed `lock/compat-1.json`, checks it and unpacks
+it. When the lock changes, the next start replaces everything in that folder
+except `auth-cookie.txt` and `.nro` files.
 
-    cargo build -p spiked-prep --release
-    ./target/release/spiked-prep
+### Building
 
-Then:
+Building needs the signing public key in `lock/public.key` (32 raw bytes).
 
-1.  Click **Select XAPK / APKM** and choose your own Roblox XAPK or APKM.
-    The app checks that its version matches the build.
-2.  Click **Select output zip** and choose where to save the zip.
-3.  Click **Build**.
+    cargo nxrs doctor
+    NVK_SDK=/path/to/your/vulkan/sdk cargo nxrs run spiked --icon spiked/icon.jpg
 
-The zip holds a `spiked/` folder. Copy that folder into `sdmc:/switch/` on
-the SD card so the files are at `sdmc:/switch/spiked/`.
+### Launching
 
-It contains `libroblox.so`, the APK assets, `android/`, `exe/ssl/cacert.pem`,
-`files/`, and `spiked.nro` if it is next to the helper. It does not contain
-`auth-cookie.txt`: create that file yourself in `spiked/`.
-
-### Manual install
-
-1.  Extract the library from your APK:
-
-    unzip -j split_config.arm64_v8a.apk lib/arm64-v8a/libroblox.so
-
-2.  Create the folder on your SD card and copy the file there:
-
-    sdmc:/switch/spiked/libroblox.so
-
-3.  Unpack the APK's `assets` folder to `sdmc:/switch/spiked/assets/` so that
-    `assets/content/configs` exists. This step is required.
-
-4.  Build:
-
-        cargo nxrs doctor
-        NVK_SDK=/path/to/your/vulkan/sdk cargo nxrs run spiked --icon spiked/icon.jpg
-
-5.  Launch from hbmenu by holding R while opening a game. Album (applet) mode
+Launch from hbmenu by holding R while opening a game. Album (applet) mode
     does not have enough memory.
 
 ## Where things get logged
@@ -97,8 +67,8 @@ Some parts are still stubbed and log their name when called.
 
 - Not affiliated with Roblox. Using it could get your account banned.
 - Custom firmware carries a risk of a console ban from Nintendo.
-- Roblox binaries and assets are not included and must
-  come from your own APK.
+- Roblox binaries and assets are not part of this project. The app
+  downloads them from another source on first start.
 
 ## Build and test
 

@@ -1,6 +1,6 @@
 [package]
 name = "spiked"
-version = "1.2.0"
+version = "1.3.0"
 edition = "2024"
 license-file = "../LICENSE"
 repository = "https://github.com/Cristiandis/spiked"
@@ -15,6 +15,8 @@ jni = { path = "../jni" }
 nxrs = "1.0.1"
 nxrs-sys = "1.0.1"
 nxrs-gui = { version = "2.2.0", default-features = false, features = ["vulkan"] }
+ed25519-compact = { version = "2", default-features = false }
+miniz_oxide = { version = "0.8", default-features = false, features = ["with-alloc"] }
 minipng = { version = "0.1.1", default-features = false }
 qrcodegen-no-heap = "1.8.1"
 serde = { version = "1", default-features = false, features = ["derive"] }

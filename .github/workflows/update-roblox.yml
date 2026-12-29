@@ -1,0 +1,35 @@
+name: Update Roblox lock
+
+on:
+  workflow_dispatch:
+    inputs:
+      version_code:
+        description: Version code (empty = latest)
+        required: false
+      compat:
+        description: Compat level
+        default: "1"
+        required: true
+
+permissions:
+  contents: write
+
+concurrency: roblox-lock
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 scripts/update_lock.py
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION_CODE: ${{ inputs.version_code }}
+          COMPAT: ${{ inputs.compat }}
+      - run: |
+          git add lock
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update Roblox lock"
+          git push --force origin HEAD:roblox-lock
