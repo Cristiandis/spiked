@@ -33,13 +33,15 @@ Runs the Android Roblox client (arm64) on a Nintendo Switch with Atmosphère.
 spiked checks for a new pinned Roblox version each time it starts. If the check fails, it starts the version you already have.
 
 > [!CAUTION]
-> Installing or updating Roblox **deletes everything in `sdmc:/switch/spiked/`** except `auth-cookie.txt` and `.nro` files. This includes the `files/` folder. Back up anything you want to keep, and don't store other files there.
+> Installing or updating Roblox **deletes everything in `sdmc:/switch/spiked/`** except `auth-cookie.txt`, `auth-cookie.bin` and `.nro` files. This includes the `files/` folder. Back up anything you want to keep, and don't store other files there.
 
 A new Roblox version may also need a new `spiked.nro`.
 
 ## Protect your account
 
-`auth-cookie.txt` keeps you signed in. **Anyone who has it can access your account.** Never share it, upload it, or include it in a bug report.
+To sign in, put your cookie in `auth-cookie.txt`. At the next start, spiked encrypts it into `auth-cookie.bin` with a key unique to your console and deletes the text file. To change accounts, add a new `auth-cookie.txt`.
+
+A copy of `auth-cookie.bin` is unreadable on another device, but **other homebrew on your console can decrypt it**. Deleted files can also be recovered from an SD card. **Anyone who has your cookie can access your account.** Never share either file or include one in a bug report.
 
 Only use builds of spiked from a source you trust. A modified NRO could steal your login.
 

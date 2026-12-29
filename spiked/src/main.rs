@@ -9,6 +9,7 @@
 mod etc1_sky;
 mod android;
 mod audio;
+mod auth;
 mod browser;
 mod overlay;
 mod route;
@@ -270,10 +271,6 @@ fn read_sd_file(name: &[u8], limit: usize) -> Option<Vec<u8>> {
     Some(bytes)
 }
 
-fn load_auth_cookie() -> Option<Vec<u8>> {
-    read_sd_file(b"/switch/spiked/auth-cookie.txt", 16 * 1024)
-}
-
 /// Reads the console theme and makes it the default.
 fn read_system_theme() {
     use nxrs_sys as sys;
@@ -341,16 +338,6 @@ fn client_overrides() -> Option<CString> {
         serde_json::Value::from(serde_json::to_string(&policy).ok()?),
     );
     CString::new(serde_json::to_string(&overrides).ok()?).ok()
-}
-
-fn save_auth_cookie(data: &[u8]) -> Option<()> {
-    let path = c"/switch/spiked/auth-cookie.txt";
-    let mut sd = FileSystem::open_sd_card().ok()?;
-    let _ = sd.delete_file(path);
-    sd.create_file(path, data.len() as i64, 0).ok()?;
-    let mut file = sd.open_file(path, OpenMode::WRITE).ok()?;
-    file.write(0, data).ok()?;
-    file.flush().ok()
 }
 
 /// Runs the constructors and then `JNI_OnLoad`, away from the console thread.
@@ -499,26 +486,22 @@ extern "C" fn start_library(_: u64) -> u64 {
         env = jni::new_environment();
         f(env, settings_class, jni::get_object_field_value(app_params, "deviceParams"));
     }
-    if let Some(bytes) = load_auth_cookie() {
-        if jni::set_auth_cookie(&bytes) {
-            if let Some(address) = android::export_symbol(
-                "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetMultipleCookies",
-            ) {
-                let mut value = [0u8; 16 * 1024];
-                let len = jni::auth_cookie(&mut value);
-                let mut header = Vec::from(&b".ROBLOSECURITY="[..]);
-                header.extend_from_slice(&value[..len]);
-                header.extend_from_slice(b"; Domain=roblox.com");
-                let cookie = nxrs::alloc::ffi::CString::new(header).ok();
-                if let Some(cookie) = cookie {
-                    let set: extern "C" fn(*const jni::JNIEnv, jni::JClass, jni::JString, jni::JString) =
-                        unsafe { core::mem::transmute(address as *const u8) };
-                    env = jni::new_environment();
-                    set(env, settings_class, jni::new_utf8(c"https://www.roblox.com/"), jni::new_utf8(&cookie));
-                }
+    if jni::logged_in() {
+        if let Some(address) = android::export_symbol(
+            "Java_com_roblox_engine_jni_NativeSettingsInterface_nativeSetMultipleCookies",
+        ) {
+            let mut value = [0u8; 16 * 1024];
+            let len = jni::auth_cookie(&mut value);
+            let mut header = Vec::from(&b".ROBLOSECURITY="[..]);
+            header.extend_from_slice(&value[..len]);
+            header.extend_from_slice(b"; Domain=roblox.com");
+            let cookie = nxrs::alloc::ffi::CString::new(header).ok();
+            if let Some(cookie) = cookie {
+                let set: extern "C" fn(*const jni::JNIEnv, jni::JClass, jni::JString, jni::JString) =
+                    unsafe { core::mem::transmute(address as *const u8) };
+                env = jni::new_environment();
+                set(env, settings_class, jni::new_utf8(c"https://www.roblox.com/"), jni::new_utf8(&cookie));
             }
-        } else {
-            log::line("auth-cookie.txt was rejected; expected a printable .ROBLOSECURITY value");
         }
     }
     crate::servers::fetch_user_id();
@@ -868,6 +851,12 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     if let Err(e) = selftest::run(&mut console) {
         let _ = writeln!(console, "SELF-TEST ERROR: {e}");
     }
+    // Before `start`, so the library thread finds the cookie in memory and a
+    // cookie that Roblox rotates early still differs from `saved_cookie`.
+    auth::sign_in();
+    let mut cookie_buf = [0u8; 16 * 1024];
+    let cookie_len = jni::auth_cookie(&mut cookie_buf);
+    let mut saved_cookie = cookie_buf[..cookie_len].to_vec();
     if let Err(e) = installed.and_then(|installed| start(&mut console, &installed.lib_sha256)) {
         let _ = writeln!(console, "ERROR: {e}");
         log::line(&format!("startup error: {e}"));
@@ -876,7 +865,6 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut console = Some(console);
     let mut frames = 0u32;
     let mut roblox_input: Option<input::RobloxInput> = None;
-    let mut saved_cookie = load_auth_cookie().unwrap_or_default();
     let mut launch_buf = vec![0u8; 64 * 1024];
     let mut screen: Option<screen::Screen> = None;
     // After a native screen closes, wait for release so the game gets no stray press.
@@ -950,7 +938,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             }
             let mut buf = [0u8; 16 * 1024];
             let n = jni::auth_cookie(&mut buf);
-            if n != 0 && saved_cookie[..] != buf[..n] && save_auth_cookie(&buf[..n]).is_some() {
+            if n != 0 && saved_cookie[..] != buf[..n] && auth::save(&buf[..n]).is_some() {
                 saved_cookie = buf[..n].to_vec();
                 log::line("auth cookie saved");
             }
