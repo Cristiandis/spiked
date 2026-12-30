@@ -233,7 +233,7 @@ pub fn hook(name: &[u8]) -> Option<usize> {
         b"vkCreateSwapchainKHR" => create_swapchain as *const (),
         b"vkDestroySwapchainKHR" => destroy_swapchain as *const (),
         b"vkQueuePresentKHR" => present as *const (),
-        _ => return None,
+        _ => return crate::pipeline_cache::hook(name),
     };
     Some(address as usize)
 }
@@ -265,6 +265,7 @@ unsafe extern "C" fn create_device(physical: Handle, info: *const DeviceInfo, al
     let create: Create = unsafe { core::mem::transmute(address) };
     let result = unsafe { create(physical, info, allocator, out) };
     if result == 0 {
+        crate::pipeline_cache::attach(unsafe { *out });
         let info = unsafe { &*info };
         let memory_type = unsafe { host_memory_type(physical) };
         let vk = unsafe { Functions::load(*out) };
@@ -358,6 +359,12 @@ unsafe extern "C" fn create_swapchain(device: Handle, info: *const SwapchainInfo
     let original = unsafe { &*info };
     let mut wanted = *original;
     wanted.usage |= 0x10; // COLOR_ATTACHMENT
+    // With only two images a frame that just misses vsync stalls for a whole one.
+    wanted.min_images = wanted.min_images.max(3);
+    crate::log::line(&format!(
+        "vulkan: swapchain present mode {}, images {} -> {}",
+        original.mode, original.min_images, wanted.min_images
+    ));
     with_state(|state| {
         let ours = state.device.filter(|d| d.handle == device);
         if let (Some(ours), Some(old)) = (ours, state.chain.take()) {
@@ -393,6 +400,7 @@ unsafe extern "C" fn destroy_swapchain(device: Handle, swapchain: u64, allocator
 }
 
 unsafe extern "C" fn destroy_device(device: Handle, allocator: *const c_void) {
+    crate::pipeline_cache::detach(device);
     with_state(|state| {
         if let Some(ours) = state.device.filter(|d| d.handle == device) {
             if let Some(chain) = state.chain.take() {

@@ -347,3 +347,25 @@ fn sockets_are_polled_in_one_batch() {
     assert_eq!(BATCHES.load(std::sync::atomic::Ordering::SeqCst), before + 1);
     events::close(&HOST, ep);
 }
+
+#[test]
+fn an_idle_wait_still_wakes_for_a_timer() {
+    use compat::events::{self, EpollEvent};
+    let ep = events::epoll_create(&HOST);
+    let timer = events::timer_create(&HOST, 1, events::NONBLOCK);
+    events::epoll_ctl(&HOST, ep, 1, timer, events::IN, 7).unwrap();
+    // Periodic, and well under the longest idle sleep.
+    events::timer_set(&HOST, timer, false, 3_000_000, 3_000_000).unwrap();
+    let mut out = [EpollEvent { events: 0, data: 0 }; 1];
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        let n = unsafe { events::epoll_wait(&HOST, ep, out.as_mut_ptr(), 1, Some(1_000_000_000)) };
+        assert_eq!(n, Ok(1));
+        let mut count = [0u8; 8];
+        unsafe { events::read(&HOST, timer, count.as_mut_ptr(), 8) };
+    }
+    // 60 ms of timer periods. Sleeping the full 50 ms each time would take a second.
+    assert!(started.elapsed() < std::time::Duration::from_millis(300));
+    events::close(&HOST, timer);
+    events::close(&HOST, ep);
+}

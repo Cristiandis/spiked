@@ -234,6 +234,28 @@ fn scan_sockets(host: &dyn Host, wanted: impl FnOnce(&mut State) -> Vec<(i32, u3
     sockets
 }
 
+/// How long a waiter may sleep without a notification. Sockets never notify, so
+/// they are polled often. Otherwise only a timer can become ready on its own,
+/// and waking every idle thread 250 times a second takes time from the others.
+fn idle_slice(
+    s: &State,
+    sockets: &[PollFd],
+    watched: impl Iterator<Item = i32>,
+    now: u64,
+) -> u64 {
+    if !sockets.is_empty() {
+        return 4_000_000;
+    }
+    watched
+        .filter_map(|fd| match s.files.get(&fd) {
+            Some(Entry { kind: Kind::Timer { next: Some(at), .. }, .. }) => {
+                Some(at.saturating_sub(now))
+            }
+            _ => None,
+        })
+        .fold(50_000_000, u64::min)
+}
+
 /// `None` if `fd` is not one of ours.
 ///
 /// # Safety
@@ -477,16 +499,18 @@ pub unsafe fn epoll_wait(
                 unsafe { out.add(n).write(EpollEvent { events: ready, data: i.data }) };
                 n += 1;
             }
+            let watched = set.iter().filter(|(_, i)| !i.disabled).map(|(&fd, _)| fd);
+            let slice = idle_slice(s, &sockets, watched, now);
             if let Some(Entry { kind: Kind::Epoll(slot), .. }) = s.files.get_mut(&ep) {
                 *slot = set;
             }
-            Ok(n as u64)
+            Ok((n as u64, slice))
         })?;
+        let (found, slice) = found;
         if found != 0 || end.is_some_and(|d| host.monotonic_ns() >= d) {
             return Ok(found);
         }
-        // Sockets and timers do not notify, so look again soon.
-        pause(host, seen, end, 4_000_000);
+        pause(host, seen, end, slice);
     }
 }
 
@@ -513,7 +537,7 @@ pub unsafe fn poll(host: &dyn Host, fds: *mut PollFd, count: usize, timeout_ns: 
         let sockets = scan_sockets(host, |_| {
             entries.iter().map(|p| (p.fd, p.events as u32)).collect()
         });
-        let ready = with(host, |s| {
+        let (ready, slice) = with(host, |s| {
             let mut n = 0;
             for p in entries.iter_mut() {
                 p.revents = 0;
@@ -522,12 +546,12 @@ pub unsafe fn poll(host: &dyn Host, fds: *mut PollFd, count: usize, timeout_ns: 
                 }
                 n += u64::from(p.revents != 0);
             }
-            n
+            (n, idle_slice(s, &sockets, entries.iter().map(|p| p.fd), now))
         });
         if ready != 0 || end.is_some_and(|d| host.monotonic_ns() >= d) {
             return ready;
         }
-        pause(host, seen, end, 4_000_000);
+        pause(host, seen, end, slice);
     }
 }
 
@@ -627,15 +651,17 @@ pub unsafe fn looper_poll(
                 return Err(POLL_WAKE);
             }
             let watches: Vec<(i32, Watch)> = looper.watches.iter().map(|(&f, &w)| (f, w)).collect();
-            Ok(watches
+            let slice = idle_slice(s, &sockets, watches.iter().map(|w| w.0), now);
+            let ready = watches
                 .into_iter()
                 .filter_map(|(fd, w)| {
                     let ready = readiness(s, &sockets, fd, looper_wanted(w.events), now).0;
                     (ready != 0).then(|| (fd, w, to_looper(ready)))
                 })
-                .collect::<Vec<_>>())
+                .collect::<Vec<_>>();
+            Ok((ready, slice))
         });
-        let ready = match step {
+        let (ready, slice) = match step {
             Ok(r) => r,
             Err(code) => return code,
         };
@@ -672,6 +698,6 @@ pub unsafe fn looper_poll(
         if end.is_some_and(|d| host.monotonic_ns() >= d) {
             return POLL_TIMEOUT;
         }
-        pause(host, seen, end, 4_000_000);
+        pause(host, seen, end, slice);
     }
 }

@@ -29,6 +29,7 @@ mod log;
 mod network;
 mod reply;
 mod newlib;
+mod pipeline_cache;
 mod ramfs;
 mod selftest;
 mod shim;
@@ -874,6 +875,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     // SAFETY: a plain applet request, undone before the process ends.
     unsafe { nxrs_sys::appletLockExit() };
     ramfs::start_saver();
+    let mut next_save = 0;
     while applet::main_loop() {
         frames += 1;
         match browser::take() {
@@ -942,6 +944,12 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 saved_cookie = buf[..n].to_vec();
                 log::line("auth cookie saved");
             }
+        }
+        // Every ten seconds, write new shaders to the card.
+        let now = compat::Host::monotonic_ns(&HOST);
+        if now >= next_save {
+            next_save = now + 10_000_000_000;
+            pipeline_cache::save_if_idle();
         }
         pad.update();
         if FINISHED.load(Relaxed) != 0 && roblox_input.is_none() {

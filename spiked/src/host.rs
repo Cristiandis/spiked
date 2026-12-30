@@ -2,7 +2,7 @@
 use compat::{Host, Wait};
 use core::arch::asm;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering::*};
+use core::sync::atomic::{AtomicU32, Ordering::*};
 use nxrs::alloc::{boxed::Box, vec::Vec};
 use nxrs_sys as sys;
 
@@ -61,19 +61,16 @@ unsafe extern "C" {
     fn setvbuf(f: *mut c_void, buf: *mut u8, mode: i32, size: usize) -> i32;
 }
 
-static FILE_LOCK: AtomicBool = AtomicBool::new(false);
+/// A futex, not a spin lock: a preempted holder would otherwise leave the other
+/// cores spinning until it ran again.
+static FILE_LOCK: compat::sync::Mutex = compat::sync::Mutex::new();
 
 fn file_lock() {
-    while FILE_LOCK
-        .compare_exchange_weak(false, true, Acquire, Relaxed)
-        .is_err()
-    {
-        core::hint::spin_loop();
-    }
+    FILE_LOCK.lock(&crate::HOST, 0);
 }
 
 fn file_unlock() {
-    FILE_LOCK.store(false, Release);
+    FILE_LOCK.unlock(&crate::HOST, 0);
 }
 
 static mut FILES: [Option<*mut c_void>; 256] = [None; 256];
@@ -322,7 +319,9 @@ impl Host for Switch {
     fn monotonic_ns(&self) -> u64 {
         // The system counter runs at 19.2 MHz.
         // SAFETY: reads a counter.
-        (u128::from(unsafe { sys::svcGetSystemTick() }) * 625 / 12) as u64
+        // 64 bits last for decades here; 128-bit division is far slower.
+        let ticks = unsafe { sys::svcGetSystemTick() };
+        ticks * 625 / 12
     }
 
     fn realtime_ns(&self) -> u64 {
