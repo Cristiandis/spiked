@@ -49,11 +49,10 @@ Only use builds of spiked from a source you trust. A modified NRO could steal yo
 
 All files are in `sdmc:/switch/spiked/`.
 
-| File            | What it contains                                                                                  |
-| --------------- | ------------------------------------------------------------------------------------------------- |
-| `progress.txt`  | Main log. The last lines show where it stopped.                                                   |
-| `crash.txt`     | Fault address (offset into `libroblox.so`), registers and call chain.                             |
-| `heartbeat.txt` | Main loop progress, frames shown, bytes received and thread positions, written every two seconds. |
+| File           | What it contains                                                      |
+| -------------- | --------------------------------------------------------------------- |
+| `progress.txt` | Main log. The last lines show where it stopped.                       |
+| `crash.txt`    | Fault address (offset into `libroblox.so`), registers and call chain. |
 
 After a freeze, wait at least 30 seconds before closing the app so the details get written. Check logs for personal information before sharing them.
 
