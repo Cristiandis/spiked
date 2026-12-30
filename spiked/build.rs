@@ -29,9 +29,28 @@ fn main() {
     println!("cargo:rerun-if-env-changed=NVK_SDK");
     let sdk = std::env::var("NVK_SDK").expect("set NVK_SDK to mesa-switch/switch/stage-vk");
     println!("cargo:rustc-link-search=native={sdk}/lib");
+    // Turbo Switch Vulkan ships `libvulkan.a` and needs two more portlibs and
+    // a stand-in for libelf. A mesa-switch build ships `libvulkan_nouveau.a`.
+    let turbo = !std::path::Path::new(&format!("{sdk}/lib/libvulkan_nouveau.a")).exists();
+    let libraries: &[&str] = if turbo {
+        let stubs = format!("{out_dir}/switch_elf_stubs.o");
+        let status = Command::new(&gcc)
+            .args(["-c", "-march=armv8-a+crc+crypto", "-mtp=soft", "-fPIE", "-O2", "-o", &stubs])
+            .arg(format!("{sdk}/stubs/switch_elf_stubs.c"))
+            .status()
+            .expect("failed to run aarch64 gcc");
+        assert!(status.success(), "switch_elf_stubs.c compile failed");
+        println!("cargo:rustc-link-arg={stubs}");
+        println!("cargo:rustc-link-search=native={root}/portlibs/switch/lib");
+        &["-lvulkan", "-lexpat", "-lzstd", "-lz"]
+    } else {
+        &["-lvulkan_nouveau"]
+    };
+    println!("cargo:rustc-link-arg=-Wl,--start-group");
+    for library in libraries {
+        println!("cargo:rustc-link-arg={library}");
+    }
     for arg in [
-        "-Wl,--start-group",
-        "-lvulkan_nouveau",
         "-lnx",
         "-lstdc++",
         "-lm",

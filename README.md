@@ -69,7 +69,7 @@ You only need this section if you want to compile spiked yourself.
 ### Requirements
 
 - devkitPro, the Rust toolchain in `rust-toolchain.toml`, and `cargo-nxrs`.
-- A Vulkan SDK (for example at `~/mesa-switch/switch/stage-vk`). Stock NVK reports no ETC2 support, so apply `patches/mesa-switch-etc2.patch` to mesa-switch and rebuild it first.
+- A Vulkan SDK (for example at `~/mesa-switch/switch/stage-vk`). You can use a mesa-switch build or [Turbo Switch Vulkan](https://github.com/kkozhelin/turbo-switch-vulkan). Remember to apply `patches/mesa-switch-etc2.patch` to mesa-switch and rebuild it first.
 - The lock signing public key in `lock/public.key` (32 raw bytes).
 
 ### Build
@@ -87,6 +87,12 @@ If you maintain a fork, use your own signing key, sign your own lock file and po
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER="qemu-aarch64 -L /usr/aarch64-linux-gnu" \
     CARGO_PROFILE_DEV_PANIC=unwind RUSTC_BOOTSTRAP=1 \
     cargo test -p compat --target aarch64-unknown-linux-gnu -Zbuild-std
+
+## Credits
+
+spiked is based on the approach of [Mocktail](https://github.com/komaruworld/mocktail), which does the same on Linux, and uses code derived from it.
+
+GPU support uses [Turbo Switch Vulkan](https://github.com/kkozhelin/turbo-switch-vulkan) by kkozhelin, or a patched mesa-switch build.
 
 ## AI usage
 
