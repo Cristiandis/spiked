@@ -37,9 +37,9 @@ spiked checks for a new pinned Roblox version each time it starts. If the check 
 
 A new Roblox version may also need a new `spiked.nro`.
 
-## Protect your account
+## Sign in
 
-To sign in, put your cookie in `auth-cookie.txt`. At the next start, spiked encrypts it into `auth-cookie.bin` with a key unique to your console and deletes the text file. To change accounts, add a new `auth-cookie.txt`.
+To sign in, use quick sign **regular sign in does not work**, spiked encrypts it into `auth-cookie.bin` with a key unique to your console and deletes the text file.
 
 A copy of `auth-cookie.bin` is unreadable on another device, but **other homebrew on your console can decrypt it**. Deleted files can also be recovered from an SD card. **Anyone who has your cookie can access your account.** Never share either file or include one in a bug report.
 
