@@ -31,7 +31,8 @@ fn main() {
     println!("cargo:rustc-link-search=native={sdk}/lib");
     // Turbo Switch Vulkan ships `libvulkan.a` and needs two more portlibs and
     // a stand-in for libelf. A mesa-switch build ships `libvulkan_nouveau.a`.
-    let turbo = !std::path::Path::new(&format!("{sdk}/lib/libvulkan_nouveau.a")).exists();
+    let turbo = std::path::Path::new(&format!("{sdk}/stubs/switch_elf_stubs.c")).exists()
+        || !std::path::Path::new(&format!("{sdk}/lib/libvulkan_nouveau.a")).exists();
     let libraries: &[&str] = if turbo {
         let stubs = format!("{out_dir}/switch_elf_stubs.o");
         let status = Command::new(&gcc)
