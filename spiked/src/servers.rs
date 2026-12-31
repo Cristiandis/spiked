@@ -337,7 +337,7 @@ fn exchange(host: &core::ffi::CStr, path: &str, body: Option<&str>, csrf: Option
         }
 
         let mut reply = Vec::new();
-        let mut chunk = [0u8; 4096];
+        let mut chunk = [0u8; 16384];
         loop {
             match connection.read(&mut chunk) {
                 Ok(0) => break,

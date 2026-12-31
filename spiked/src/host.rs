@@ -2,7 +2,7 @@
 use compat::{Host, Wait};
 use core::arch::asm;
 use core::ffi::c_void;
-use core::sync::atomic::{AtomicU32, Ordering::*};
+use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use nxrs::alloc::{boxed::Box, vec::Vec};
 use nxrs_sys as sys;
 
@@ -24,20 +24,8 @@ struct Native {
 }
 
 pub static SPAWNED: AtomicU32 = AtomicU32::new(0);
-/// Time spent in file reads and writes, and bytes written.
-pub static DISK_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Bytes written to files.
 pub static DISK_WRITTEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-
-/// Runs a disk operation and adds up how long it took.
-pub fn timed<R>(run: impl FnOnce() -> R) -> R {
-    // SAFETY: reads a counter.
-    let start = unsafe { sys::svcGetSystemTick() };
-    let result = run();
-    // SAFETY: as above.
-    let ticks = unsafe { sys::svcGetSystemTick() } - start;
-    DISK_US.fetch_add(ticks * 5 / 96, core::sync::atomic::Ordering::Relaxed);
-    result
-}
 
 pub struct Switch {
     lock: compat::sync::Mutex,
@@ -73,10 +61,11 @@ fn file_unlock() {
     FILE_LOCK.unlock(&crate::HOST, 0);
 }
 
-static mut FILES: [Option<*mut c_void>; 256] = [None; 256];
-static mut INODES: [u64; 256] = [0; 256];
+static FILES: [AtomicPtr<c_void>; 256] =
+    [const { AtomicPtr::new(core::ptr::null_mut()) }; 256];
+static INODES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 /// Descriptor holds a fake `/proc` file.
-static mut PROCFS: [bool; 256] = [false; 256];
+static PROCFS: [AtomicBool; 256] = [const { AtomicBool::new(false) }; 256];
 
 /// Sentinel stream values for virtual devices that have no `FILE*`.
 const DEV_URANDOM: *mut c_void = 1 as *mut c_void;
@@ -86,13 +75,22 @@ fn file_slot(fd: u64) -> Option<*mut c_void> {
     if fd < 3 || fd >= 259 {
         return None;
     }
-    let base = core::ptr::addr_of!(FILES) as *const Option<*mut c_void>;
-    unsafe { *base.add((fd - 3) as usize) }
+    let fp = FILES[(fd - 3) as usize].load(Acquire);
+    (!fp.is_null()).then_some(fp)
+}
+
+pub fn has_fd(fd: i32) -> bool {
+    fd >= 3 && file_slot(fd as u64).is_some()
 }
 
 /// Sizes of open files, for while the file system refuses a second open.
-static SIZES: [core::sync::atomic::AtomicI64; 256] =
-    [const { core::sync::atomic::AtomicI64::new(0) }; 256];
+static SIZES: [AtomicI64; 256] = [const { AtomicI64::new(0) }; 256];
+
+/// What `fstat_size` found for files that are open for reading only. Horizon lets
+/// nobody write to a file meanwhile, so the size holds until they are closed.
+static FIXED_SIZES: [AtomicI64; 256] = [const { AtomicI64::new(CHANGEABLE) }; 256];
+const CHANGEABLE: i64 = -2;
+const NOT_ASKED: i64 = -1;
 
 pub fn open_size(inode: u64) -> Option<i64> {
     (3..259u64)
@@ -105,27 +103,18 @@ pub fn file_inode(fd: i64) -> u64 {
     if fd < 3 || fd >= 259 {
         return 0;
     }
-    unsafe {
-        let base = core::ptr::addr_of!(INODES) as *const u64;
-        *base.add((fd - 3) as usize)
-    }
+    INODES[(fd - 3) as usize].load(Relaxed)
 }
 
 fn set_file_inode(fd: u64, value: u64) {
     if fd >= 3 && fd < 259 {
-        unsafe {
-            let base = core::ptr::addr_of_mut!(INODES) as *mut u64;
-            *base.add((fd - 3) as usize) = value;
-        }
+        INODES[(fd - 3) as usize].store(value, Relaxed);
     }
 }
 
 fn set_fd_proc(fd: u64, value: bool) {
     if fd >= 3 && fd < 259 {
-        unsafe {
-            let base = core::ptr::addr_of_mut!(PROCFS) as *mut bool;
-            *base.add((fd - 3) as usize) = value;
-        }
+        PROCFS[(fd - 3) as usize].store(value, Relaxed);
     }
 }
 
@@ -134,28 +123,20 @@ pub fn fd_is_proc(fd: i64) -> bool {
     if fd < 3 || fd >= 259 {
         return false;
     }
-    unsafe {
-        let base = core::ptr::addr_of!(PROCFS) as *const bool;
-        *base.add((fd - 3) as usize)
-    }
+    PROCFS[(fd - 3) as usize].load(Relaxed)
 }
 
 fn set_file_slot(fd: u64, value: Option<*mut c_void>) {
     if fd >= 3 && fd < 259 {
-        unsafe {
-            let base = core::ptr::addr_of_mut!(FILES) as *mut Option<*mut c_void>;
-            *base.add((fd - 3) as usize) = value;
-        }
+        FIXED_SIZES[(fd - 3) as usize].store(CHANGEABLE, Relaxed);
+        FILES[(fd - 3) as usize].store(value.unwrap_or(core::ptr::null_mut()), Release);
     }
 }
 
 fn find_free_slot() -> Option<u64> {
     for i in 0..256 {
-        unsafe {
-            let base = core::ptr::addr_of!(FILES) as *const Option<*mut c_void>;
-            if (*base.add(i)).is_none() {
-                return Some((i + 3) as u64);
-            }
+        if FILES[i].load(Relaxed).is_null() {
+            return Some((i + 3) as u64);
         }
     }
     None
@@ -167,9 +148,7 @@ pub fn truncate(fd: u64, len: i64) -> bool {
         fn fileno(f: *mut c_void) -> i32;
         fn ftruncate(fd: i32, len: i64) -> i32;
     }
-    file_lock();
     let fp = file_slot(fd);
-    file_unlock();
     match fp {
         Some(fp) if fp != DEV_NULL && fp != DEV_URANDOM => {
             let done = crate::ramfs::truncate(fp, len)
@@ -181,6 +160,100 @@ pub fn truncate(fd: u64, len: i64) -> bool {
         }
         _ => false,
     }
+}
+
+pub fn fstat_size(fd: i32) -> Option<i64> {
+    let fp = file_slot(fd as u64)?;
+    if fp == DEV_NULL || fp == DEV_URANDOM {
+        return Some(0);
+    }
+    if let Some(size) = crate::ramfs::stream_size(fp) {
+        return Some(size);
+    }
+    let fixed = &FIXED_SIZES[(fd - 3) as usize];
+    let known = fixed.load(Relaxed);
+    if known >= 0 {
+        return Some(known);
+    }
+    let size = crate::files::positional(fd, || unsafe {
+        let here = ftell(fp);
+        if here < 0 || fseek(fp, 0, 2) != 0 {
+            compat::abi::set_errno(22);
+            return -1;
+        }
+        let end = ftell(fp);
+        fseek(fp, here, 0);
+        end
+    });
+    if size >= 0 {
+        // Only if it is `NOT_ASKED`; the exchange fails for other files.
+        let _ = fixed.compare_exchange(NOT_ASKED, size, Relaxed, Relaxed);
+    }
+    Some(size)
+}
+
+pub unsafe fn pread_file(fd: i32, buf: *mut u8, len: usize, at: i64) -> Option<i64> {
+    let fp = file_slot(fd as u64)?;
+    if buf.is_null() || at < 0 {
+        compat::abi::set_errno(22);
+        return Some(-1);
+    }
+    if fp == DEV_URANDOM {
+        // SAFETY: the caller provides `len` writable bytes.
+        let out = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+        crate::HOST.random(out);
+        return Some(len as i64);
+    }
+    if fp == DEV_NULL {
+        return Some(0);
+    }
+    if let Some(n) = unsafe { crate::ramfs::pread(fp, buf, len, at) } {
+        return Some(n as i64);
+    }
+    Some(crate::files::positional(fd, || unsafe {
+        let here = ftell(fp);
+        // Seek even when already there: it drops the stdio buffer, which newlib
+        // needs between reads and writes on the same stream.
+        if here < 0 || fseek(fp, at, 0) != 0 {
+            compat::abi::set_errno(22);
+            return -1;
+        }
+        let n = crate::slow::stream("read", fp, || fread(buf, 1, len, fp));
+        fseek(fp, here, 0);
+        n as i64
+    }))
+}
+
+pub unsafe fn pwrite_file(fd: i32, buf: *mut u8, len: usize, at: i64) -> Option<i64> {
+    let fp = file_slot(fd as u64)?;
+    if buf.is_null() || at < 0 {
+        compat::abi::set_errno(22);
+        return Some(-1);
+    }
+    if fp == DEV_NULL || fp == DEV_URANDOM {
+        return Some(len as i64);
+    }
+    if let Some(n) = unsafe { crate::ramfs::pwrite(fp, buf, len, at) } {
+        let n = n as i64;
+        if n >= 0 {
+            SIZES[(fd - 3) as usize].fetch_max(at + n, Relaxed);
+        }
+        return Some(n);
+    }
+    Some(crate::files::positional(fd, || unsafe {
+        let here = ftell(fp);
+        // As in `pread_file`; without it a write can land after read-ahead data.
+        if here < 0 || fseek(fp, at, 0) != 0 {
+            compat::abi::set_errno(22);
+            return -1;
+        }
+        let n = crate::slow::stream("write", fp, || fwrite(buf, 1, len, fp));
+        DISK_WRITTEN.fetch_add(n as u64, Relaxed);
+        // The position, not `at + n`: append streams write at the end.
+        SIZES[(fd - 3) as usize].fetch_max(ftell(fp), Relaxed);
+        fseek(fp, here, 0);
+        n as i64
+    }))
 }
 
 /// The descriptor for a stdio stream, allocating one on first use (`fileno`).
@@ -199,19 +272,19 @@ pub fn stream_fd(fp: *mut c_void) -> i32 {
 
 /// The stream behind a descriptor, for `fdopen`.
 pub fn fd_stream(fd: i32) -> Option<*mut c_void> {
-    file_lock();
-    let fp = file_slot(fd as u64).filter(|&fp| fp as usize > 2);
-    file_unlock();
-    fp
+    file_slot(fd as u64).filter(|&fp| fp as usize > 2)
 }
 
 /// Called when a stream is closed through stdio.
 pub fn forget_stream(fp: *mut c_void) {
+    crate::slow::closed(fp);
     file_lock();
     for fd in 3..259 {
         if file_slot(fd) == Some(fp) {
             set_file_slot(fd, None);
             set_file_inode(fd, 0);
+            set_fd_proc(fd, false);
+            SIZES[(fd - 3) as usize].store(0, Relaxed);
         }
     }
     file_unlock();
@@ -401,6 +474,20 @@ impl Host for Switch {
         true
     }
 
+    /// The engine asks for negative values for its audio threads only. One step
+    /// above the others is enough to run at once when there is sound to mix.
+    fn set_nice(&self, nice: i32) {
+        const RAISE: bool = true;
+        let raised = RAISE && nice < 0;
+        let priority = if raised { 0x3A } else { 0x3B };
+        // SAFETY: changes the calling thread.
+        let result = unsafe { sys::svcSetThreadPriority(sys::CUR_THREAD_HANDLE, priority) };
+        if result == 0 {
+            compat::thread::set_raised(self, raised);
+        }
+        crate::log::line(&nxrs::alloc::format!("thread priority: nice {nice} -> {priority:#x}, result {result:#x}"));
+    }
+
     fn random(&self, out: &mut [u8]) {
         // SAFETY: a writable slice.
         unsafe { sys::randomGet(out.as_mut_ptr().cast(), out.len() as _) };
@@ -408,6 +495,7 @@ impl Host for Switch {
 
     fn terminate(&self, why: &str) -> ! {
         crate::log::line(why);
+        crate::log::flush();
         // Visible as a crash, so nothing runs on with corrupted state.
         // SAFETY: stops the process.
         unsafe { asm!("brk #1", options(noreturn)) }
@@ -418,6 +506,33 @@ impl Host for Switch {
     }
 
     fn poll_sockets(&self, fds: &mut [compat::events::PollFd]) {
+        const INLINE: usize = 64;
+        if fds.len() <= INLINE {
+            let mut index = [0usize; INLINE];
+            let mut raw = [const { sys::pollfd { fd: 0, events: 0, revents: 0 } }; INLINE];
+            let mut count = 0usize;
+            for (i, p) in fds.iter().enumerate() {
+                if let Some(fd) = crate::network::raw_fd(p.fd) {
+                    index[count] = i;
+                    raw[count] = sys::pollfd { fd, events: p.events, revents: 0 };
+                    count += 1;
+                }
+            }
+            if count == 0 {
+                return;
+            }
+            // SAFETY: a valid array of `count` entries, and no waiting.
+            let n = unsafe { sys::bsdPoll(raw.as_mut_ptr(), count as _, 0) };
+            for k in 0..count {
+                let p = &mut fds[index[k]];
+                p.revents = if n > 0 { raw[k].revents } else { 0 };
+                if crate::log::VERBOSE {
+                    let result = if n < 0 { -1 } else { i64::from(p.revents) };
+                    crate::network::trace_poll(p.fd, p.events as u32, result);
+                }
+            }
+            return;
+        }
         let (index, mut raw): (Vec<usize>, Vec<sys::pollfd>) = fds
             .iter()
             .enumerate()
@@ -434,8 +549,10 @@ impl Host for Switch {
         for (&i, answer) in index.iter().zip(&raw) {
             let p = &mut fds[i];
             p.revents = if n > 0 { answer.revents } else { 0 };
-            let result = if n < 0 { -1 } else { i64::from(p.revents) };
-            crate::network::trace_poll(p.fd, p.events as u32, result);
+            if crate::log::VERBOSE {
+                let result = if n < 0 { -1 } else { i64::from(p.revents) };
+                crate::network::trace_poll(p.fd, p.events as u32, result);
+            }
         }
     }
 
@@ -534,72 +651,156 @@ impl Host for Switch {
         // SAFETY: a NUL-terminated path from the caller.
         let raw = unsafe { core::ffi::CStr::from_ptr(path.cast()) }.to_bytes();
         let clean = compat::path::normalize(raw);
-        let mut full = Vec::from(if clean.first() == Some(&b'/') { &b"sdmc:"[..] } else { b"" });
-        full.extend_from_slice(&clean);
-        full.push(0);
 
         // Linux open flags: what exists decides how stdio must open it.
         let writable = flags & 3 != 0;
         let (create, exclusive, truncate, append) =
             (flags & 0x40 != 0, flags & 0x80 != 0, flags & 0x200 != 0, flags & 0x400 != 0);
-        // SAFETY: NUL-terminated strings throughout.
-        let open = |mode: &core::ffi::CStr| unsafe { fopen(full.as_ptr(), mode.as_ptr().cast()) };
-        // Ask the file system instead of opening: a second open fails while the
-        // file is held for writing, and "w+b" would then be chosen for it.
-        // SAFETY: a NUL-terminated path.
-        let kind = unsafe { crate::files::sd_path(path.cast()) }.and_then(|p| crate::files::kind(&p));
-        let exists = kind.is_some();
-        // SQLite opens directories without O_DIRECTORY to sync them.
-        if kind == Some(true) && !writable {
-            file_lock();
-            let slot = find_free_slot();
-            if let Some(fd) = slot {
-                set_file_slot(fd, Some(DEV_NULL));
-                set_file_inode(fd, path_inode(&clean));
+
+        if crate::ramfs::handles(&clean) {
+            let exists = crate::ramfs::size(&clean).is_some();
+            if exists && create && exclusive {
+                return -17; // EEXIST
             }
-            file_unlock();
-            return slot.map_or(-24, |fd| fd as i64);
+            if !exists && !create {
+                crate::trace::file("open", &clean, format_args!("not found (flags {flags:#x})"));
+                return -2;
+            }
+            let fp = crate::ramfs::open(&clean, create, truncate);
+            if fp.is_null() {
+                crate::log::line(&nxrs::alloc::format!(
+                    "open failed (flags {flags:#x}) {}",
+                    nxrs::alloc::string::String::from_utf8_lossy(&clean)
+                ));
+                return -13;
+            }
+            let size = crate::ramfs::stream_size(fp).unwrap_or(0);
+            crate::trace::file("open", &clean, format_args!("{size} bytes (flags {flags:#x})"));
+            let fd = stream_fd(fp);
+            if fd >= 0 {
+                SIZES[fd as usize - 3].store(size, Relaxed);
+                set_file_inode(fd as u64, path_inode(&clean));
+            } else {
+                unsafe { fclose(fp) };
+            }
+            return i64::from(fd);
         }
-        if exists && create && exclusive {
-            return -17; // EEXIST
-        }
-        if !exists && !create {
-            crate::trace::file("open", &clean, format_args!("not found (flags {flags:#x})"));
-            return -2;
-        }
-        let ram = crate::ramfs::handles(&clean);
-        let fp = if ram {
-            crate::ramfs::open(&clean, create, truncate)
+
+        let prefix: &[u8] = if clean.first() == Some(&b'/') { b"sdmc:" } else { b"" };
+        let mut stack_full = [0u8; 0x308];
+        let mut heap_full = Vec::new();
+        let full_ptr = if prefix.len() + clean.len() < stack_full.len() {
+            stack_full[..prefix.len()].copy_from_slice(prefix);
+            stack_full[prefix.len()..prefix.len() + clean.len()].copy_from_slice(&clean);
+            stack_full[prefix.len() + clean.len()] = 0;
+            stack_full.as_ptr()
         } else {
-            match (writable, exists && !truncate) {
-            (false, true) => open(c"rb"),
-            (true, true) if append => open(c"a+b"),
-            (true, true) => open(c"r+b"),
-            // New or truncated; readable too, so O_RDWR works.
-            _ => open(c"w+b"),
-            }
+            heap_full.reserve_exact(prefix.len() + clean.len() + 1);
+            heap_full.extend_from_slice(prefix);
+            heap_full.extend_from_slice(&clean);
+            heap_full.push(0);
+            heap_full.as_ptr()
         };
-        if fp.is_null() {
-            crate::log::line(&nxrs::alloc::format!("open failed (flags {flags:#x}) {}", nxrs::alloc::string::String::from_utf8_lossy(&clean)));
-            return -13;
-        }
-        if !ram && (!writable || !exists || truncate) {
+        // SAFETY: NUL-terminated strings throughout.
+        let open = |mode: &core::ffi::CStr| {
+            crate::slow::path("open", &clean, || unsafe { fopen(full_ptr, mode.as_ptr().cast()) })
+        };
+
+        let (fp, exists) = if !writable && !create && !truncate {
+            // Fast path for read-only opens: try `fopen("rb")` directly instead of
+            // paying an extra `fsFsGetEntryType` IPC up front.
+            let fp = open(c"rb");
+            if !fp.is_null() {
+                (fp, true)
+            } else {
+                let kind = crate::files::sd_path_from_clean(&clean).and_then(|p| crate::files::kind(&p));
+                // SQLite opens directories without O_DIRECTORY to sync them.
+                if kind == Some(true) {
+                    file_lock();
+                    let slot = find_free_slot();
+                    if let Some(fd) = slot {
+                        set_file_slot(fd, Some(DEV_NULL));
+                        set_file_inode(fd, path_inode(&clean));
+                    }
+                    file_unlock();
+                    return slot.map_or(-24, |fd| fd as i64);
+                }
+                if kind.is_none() {
+                    crate::trace::file("open", &clean, format_args!("not found (flags {flags:#x})"));
+                    return -2;
+                }
+                crate::log::line(&nxrs::alloc::format!(
+                    "open failed (flags {flags:#x}) {}",
+                    nxrs::alloc::string::String::from_utf8_lossy(&clean)
+                ));
+                return -13;
+            }
+        } else {
+            // Ask the file system instead of opening: a second open fails while the
+            // file is held for writing, and "w+b" would then be chosen for it.
+            let kind = crate::files::sd_path_from_clean(&clean).and_then(|p| crate::files::kind(&p));
+            let exists = kind.is_some();
+            if kind == Some(true) && !writable {
+                file_lock();
+                let slot = find_free_slot();
+                if let Some(fd) = slot {
+                    set_file_slot(fd, Some(DEV_NULL));
+                    set_file_inode(fd, path_inode(&clean));
+                }
+                file_unlock();
+                return slot.map_or(-24, |fd| fd as i64);
+            }
+            if exists && create && exclusive {
+                return -17; // EEXIST
+            }
+            if !exists && !create {
+                crate::trace::file("open", &clean, format_args!("not found (flags {flags:#x})"));
+                return -2;
+            }
+            let fp = match (writable, exists && !truncate) {
+                (false, true) => open(c"rb"),
+                (true, true) if append => open(c"a+b"),
+                (true, true) => open(c"r+b"),
+                // New or truncated; readable too, so O_RDWR works.
+                _ => open(c"w+b"),
+            };
+            if fp.is_null() {
+                crate::log::line(&nxrs::alloc::format!(
+                    "open failed (flags {flags:#x}) {}",
+                    nxrs::alloc::string::String::from_utf8_lossy(&clean)
+                ));
+                return -13;
+            }
+            (fp, exists)
+        };
+        if !writable || !exists || truncate {
             // Before any I/O: 64 KiB per read request instead of newlib's default.
             // SAFETY: a fresh stream; 0 is _IOFBF and stdio owns the buffer.
             unsafe { setvbuf(fp, core::ptr::null_mut(), 0, 0x10000) };
         }
-        let size = unsafe {
+        let size = if !exists || truncate {
+            0
+        } else if writable || crate::log::VERBOSE {
+            unsafe {
             fseek(fp, 0, 2);
             let size = ftell(fp);
             fseek(fp, 0, 0);
             size
+            }
+        } else {
+            0
         };
         crate::trace::file("open", &clean, format_args!("{size} bytes (flags {flags:#x})"));
+        crate::slow::opened(fp, &clean);
         let fd = stream_fd(fp);
         if fd >= 0 {
             SIZES[fd as usize - 3].store(size as i64, Relaxed);
+            if !writable && !create && !truncate {
+                FIXED_SIZES[fd as usize - 3].store(NOT_ASKED, Relaxed);
+            }
             set_file_inode(fd as u64, path_inode(&clean));
         } else {
+            crate::slow::closed(fp);
             unsafe { fclose(fp) };
         }
         i64::from(fd)
@@ -634,10 +835,12 @@ impl Host for Switch {
                 set_file_slot(fd, None);
                 set_file_inode(fd, 0);
                 set_fd_proc(fd, false);
+                SIZES[(fd - 3) as usize].store(0, Relaxed);
                 file_unlock();
                 if fp == DEV_URANDOM || fp == DEV_NULL {
                     0
                 } else {
+                    crate::slow::closed(fp);
                     unsafe { fclose(fp) }
                 }
             }
@@ -652,15 +855,7 @@ impl Host for Switch {
         if crate::network::raw_fd(fd as i32).is_some() {
             return unsafe { crate::network::receive(fd as i32, buf, len) };
         }
-        file_lock();
-        let fp = match file_slot(fd) {
-            Some(fp) => fp,
-            None => {
-                file_unlock();
-                return -9;
-            }
-        };
-        file_unlock();
+        let Some(fp) = file_slot(fd) else { return -9 };
         if buf.is_null() { return -22; }
         if fp == DEV_URANDOM {
             // SAFETY: the caller provides `len` writable bytes.
@@ -671,7 +866,7 @@ impl Host for Switch {
         if fp == DEV_NULL {
             return 0;
         }
-        let n = timed(|| unsafe { fread(buf, 1, len, fp) });
+        let n = crate::slow::stream("read", fp, || unsafe { fread(buf, 1, len, fp) });
         if n == 0 {
             0
         } else {
@@ -683,20 +878,12 @@ impl Host for Switch {
         if crate::network::raw_fd(fd as i32).is_some() {
             return unsafe { crate::network::transmit(fd as i32, buf, len) };
         }
-        file_lock();
-        let fp = match file_slot(fd) {
-            Some(fp) => fp,
-            None => {
-                file_unlock();
-                return -9;
-            }
-        };
-        file_unlock();
+        let Some(fp) = file_slot(fd) else { return -9 };
         if buf.is_null() { return -22; }
         if fp == DEV_NULL || fp == DEV_URANDOM {
             return len as i64;
         }
-        let n = timed(|| unsafe { fwrite(buf, 1, len, fp) });
+        let n = crate::slow::stream("write", fp, || unsafe { fwrite(buf, 1, len, fp) });
         DISK_WRITTEN.fetch_add(n as u64, Relaxed);
         // SAFETY: the same live stream.
         SIZES[(fd - 3) as usize].fetch_max(unsafe { ftell(fp) } as i64, Relaxed);
@@ -707,15 +894,7 @@ impl Host for Switch {
     }
 
     fn seek_file(&self, fd: u64, off: i64, whence: i32) -> i64 {
-        file_lock();
-        let fp = match file_slot(fd) {
-            Some(fp) => fp,
-            None => {
-                file_unlock();
-                return -9;
-            }
-        };
-        file_unlock();
+        let Some(fp) = file_slot(fd) else { return -9 };
         if fp == DEV_URANDOM || fp == DEV_NULL {
             return 0;
         }

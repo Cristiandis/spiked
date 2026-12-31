@@ -45,7 +45,13 @@ exports! {
     sched_get_priority_min(_policy: i32) -> i32 { 0 }
     sched_get_priority_max(_policy: i32) -> i32 { 0 }
     getpriority(_which: i32, _who: u32) -> i32 { 0 }
-    setpriority(_which: i32, _who: u32, _priority: i32) -> i32 { 0 }
+    // The engine uses it for its audio threads, always on the calling thread.
+    setpriority(which: i32, who: u32, priority: i32) -> i32 {
+        if which == 0 && who == 0 {
+            rt().host.set_nice(priority);
+        }
+        0
+    }
     mlock(_a: u64, _len: u64) -> i32 { 0 }
     msync(_a: u64, _len: u64, _flags: i32) -> i32 { 0 }
     fchmod(_fd: i32, _mode: u32) -> i32 { 0 }

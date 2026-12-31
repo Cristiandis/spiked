@@ -208,9 +208,17 @@ unsafe extern "C" fn timed_fwrite(data: *const u8, size: usize, count: usize, fi
     }
     let file = stream(file);
     // SAFETY: the caller's arguments with the stream translated.
-    let n = crate::host::timed(|| unsafe { fwrite(data, size, count, file) });
+    let n = crate::slow::stream("write", file, || unsafe { fwrite(data, size, count, file) });
     crate::host::DISK_WRITTEN.fetch_add((n * size) as u64, Relaxed);
     n
+}
+
+unsafe extern "C" fn timed_fread(out: *mut u8, size: usize, count: usize, file: *mut c_void) -> usize {
+    unsafe extern "C" {
+        fn fread(out: *mut u8, size: usize, count: usize, file: *mut c_void) -> usize;
+    }
+    // SAFETY: the caller's arguments.
+    crate::slow::stream("read", file, || unsafe { fread(out, size, count, file) })
 }
 
 #[allow(clashing_extern_declarations)]
@@ -302,31 +310,62 @@ struct Asset {
     path: String,
 }
 
-unsafe extern "C" fn asset_open(_manager: u64, name: *const c_char, _mode: i32) -> *mut Asset {
+unsafe extern "C" fn asset_open(manager: u64, name: *const c_char, mode: i32) -> *mut Asset {
+    // SAFETY: NUL-terminated name from the caller.
+    let path = unsafe { CStr::from_ptr(name) }.to_bytes();
+    // SAFETY: the caller's arguments.
+    crate::slow::path("load asset", path, || unsafe { asset_load(manager, name, mode) })
+}
+
+unsafe fn asset_load(_manager: u64, name: *const c_char, _mode: i32) -> *mut Asset {
     unsafe extern "C" {
         fn fopen(path: *const u8, mode: *const u8) -> *mut c_void;
         fn fread(out: *mut u8, size: usize, n: usize, f: *mut c_void) -> usize;
         fn fclose(f: *mut c_void) -> i32;
         fn fseek(f: *mut c_void, off: i64, whence: i32) -> i32;
         fn ftell(f: *mut c_void) -> i64;
+        fn setvbuf(f: *mut c_void, buf: *mut u8, mode: i32, size: usize) -> i32;
     }
+    const PREFIXES: [&str; 3] = [
+        "sdmc:/switch/spiked/assets/",
+        "sdmc:/switch/spiked/assets/content/",
+        "sdmc:/switch/spiked/assets/ExtraContent/",
+    ];
+
     // SAFETY: NUL-terminated name from the caller.
     let name = unsafe { text(name) };
+    let name_bytes = name.as_bytes();
     // Try the common on-disk layouts: the extracted `assets` root, its
     // `content` child (matches the C++ mocktail default asset path), and the
     // sibling `ExtraContent` tree, so users do not need one exact extraction.
-    let candidates = [
-        format!("sdmc:/switch/spiked/assets/{name}\0"),
-        format!("sdmc:/switch/spiked/assets/content/{name}\0"),
-        format!("sdmc:/switch/spiked/assets/ExtraContent/{name}\0"),
-    ];
+    let mut stack_path = [0u8; 0x320];
     let mut file = core::ptr::null_mut();
     let mut found_path = String::new();
-    for candidate in &candidates {
+    // Always in this order: a name present under two roots must resolve the
+    // same way every time.
+    for root in PREFIXES {
+        let prefix = root.as_bytes();
+        let total = prefix.len() + name_bytes.len();
+        let mut heap_path = Vec::new();
+        let ptr = if total < stack_path.len() {
+            stack_path[..prefix.len()].copy_from_slice(prefix);
+            stack_path[prefix.len()..total].copy_from_slice(name_bytes);
+            stack_path[total] = 0;
+            stack_path.as_ptr()
+        } else {
+            heap_path.reserve_exact(total + 1);
+            heap_path.extend_from_slice(prefix);
+            heap_path.extend_from_slice(name_bytes);
+            heap_path.push(0);
+            heap_path.as_ptr()
+        };
         // SAFETY: NUL-terminated candidate path.
-        file = unsafe { fopen(candidate.as_ptr(), c"rb".as_ptr().cast()) };
+        file = unsafe { fopen(ptr, c"rb".as_ptr().cast()) };
         if !file.is_null() {
-            found_path = candidate.clone();
+            found_path.reserve_exact(total + 1);
+            found_path.push_str(root);
+            found_path.push_str(name);
+            found_path.push('\0');
             break;
         }
     }
@@ -338,6 +377,8 @@ unsafe extern "C" fn asset_open(_manager: u64, name: *const c_char, _mode: i32) 
         }
         // One read of the whole file: each small read is a round trip to the
         // file system service, and a growing buffer is copied again and again.
+        // `_IONBF` (2) avoids allocating newlib's 1 KiB stdio buffer for a single bulk read.
+        setvbuf(file, core::ptr::null_mut(), 2, 0);
         fseek(file, 0, 2);
         let size = ftell(file).max(0) as usize;
         fseek(file, 0, 0);
@@ -350,14 +391,10 @@ unsafe extern "C" fn asset_open(_manager: u64, name: *const c_char, _mode: i32) 
         let n = fread(data.as_mut_ptr(), 1, size, file);
         data.truncate(n);
         fclose(file);
-        let transcode_path = if crate::etc1_sky::is_bundled_sky_texture(name) {
-            name
-        } else {
-            found_path.trim_end_matches('\0')
-        };
-        if crate::etc1_sky::is_bundled_sky_texture(transcode_path) {
-            let _ = crate::etc1_sky::transcode_etc1_sky_texture_for_vulkan(transcode_path, &mut data);
-        }
+        let _ = crate::etc1_sky::transcode_etc1_sky_texture_for_vulkan(
+            found_path.trim_end_matches('\0'),
+            &mut data,
+        );
         Box::into_raw(Box::new(Asset { data, path: found_path }))
     }
 }
@@ -407,6 +444,7 @@ pub fn resolve(name: &str) -> Option<u64> {
         "fputs" => std_streams::fputs as *const (),
         "fputc" => std_streams::fputc as *const (),
         "putc" => std_streams::putc as *const (),
+        "fread" | "__fread_chk" => timed_fread as *const (),
         "fwrite" | "__fwrite_chk" => timed_fwrite as *const (),
         "fflush" => std_streams::fflush as *const (),
         "vfprintf" => std_streams::vfprintf as *const (),

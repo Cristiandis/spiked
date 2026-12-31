@@ -68,7 +68,7 @@ exports! {
     madvise(a: u64, len: u64, advice: u64) -> i64 { kernel(233, [a, len, advice, 0, 0, 0]) }
     getpid() -> u32 { 1 }
     gettid() -> u32 { me() }
-    sched_yield() -> i32 { rt().host.sleep_ns(0); 0 }
+    sched_yield() -> i32 { thread::yield_now(rt().host); 0 }
 
     pthread_mutex_init(m: *const Mutex, attr: *const i64) -> i32 {
         // SAFETY: Bionic's mutexattr is a long holding the type in its low bits.

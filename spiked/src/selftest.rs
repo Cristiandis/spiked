@@ -61,6 +61,13 @@ pub fn run(console: &mut Console) -> Result<(), String> {
     patch::set_handler(on_svc);
     thread::attach(&HOST);
     crate::shim::init_streams();
+    // Zeroing fresh memory took place inside the engine's mmap calls. Do it early
+    // instead. The pause lets a waiting mmap have the lock.
+    compat::Host::spawn(&HOST, 0x4000, Box::new(|| {
+        while runtime.arena.zero_ahead(&HOST, 1 << 20) {
+            compat::Host::sleep_ns(&HOST, 50_000);
+        }
+    }));
 
     Ok(())
 }

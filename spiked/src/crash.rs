@@ -216,4 +216,5 @@ pub extern "C" fn __libnx_exception_handler(dump: *const sys::ThreadExceptionDum
         }
         fclose(file);
     }
+    crate::log::flush_after_crash();
 }

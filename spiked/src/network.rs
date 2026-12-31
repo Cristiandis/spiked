@@ -108,6 +108,7 @@ static LAST_POLL: [AtomicU32; FD_COUNT] = [const { AtomicU32::new(u32::MAX) }; F
 /// Logs a poll only when it differs from the previous one on this socket, so
 /// that waits which report nothing show up without flooding the log.
 pub fn trace_poll(fd: i32, events: u32, revents: i64) {
+    if !crate::log::VERBOSE { return; }
     let Some(last) = fd.checked_sub(FD_BASE).and_then(|i| LAST_POLL.get(i as usize)) else { return };
     let now = events << 16 | (revents as u32 & 0xffff);
     if last.swap(now, Ordering::Relaxed) != now {
@@ -183,7 +184,9 @@ pub unsafe fn receive(fd: i32, buf: *mut u8, len: usize) -> i64 {
     let n = unsafe { sys::bsdRecv(raw, buf.cast(), len, 0) } as i64;
     // Kernel convention: the caller turns a negative value into errno.
     let n = if n < 0 { -i64::from(host_errno()) } else { n };
-    trace("receive", fd, len, n);
+    if crate::log::VERBOSE {
+        trace("receive", fd, len, n);
+    }
     count(n);
     n
 }
@@ -193,7 +196,9 @@ pub unsafe fn transmit(fd: i32, buf: *const u8, len: usize) -> i64 {
     let n = unsafe { sys::bsdSend(raw, buf.cast(), len, 0) } as i64;
     // Kernel convention: the caller turns a negative value into errno.
     let n = if n < 0 { -i64::from(host_errno()) } else { n };
-    trace("transmit", fd, len, n);
+    if crate::log::VERBOSE {
+        trace("transmit", fd, len, n);
+    }
     n
 }
 
@@ -339,14 +344,18 @@ unsafe extern "C" fn shutdown(fd: c_int, how: c_int) -> c_int {
 unsafe extern "C" fn send(fd: c_int, buf: *const c_void, len: usize, flags: c_int) -> isize {
     let Some(raw) = raw_fd(fd) else { compat::abi::set_errno(9); return -1 };
     let n = libc_result(unsafe { sys::bsdSend(raw, buf, len, message_flags(flags)) } as i64);
-    trace("send", fd, len, if n < 0 { -i64::from(host_errno()) } else { n });
+    if crate::log::VERBOSE {
+        trace("send", fd, len, if n < 0 { -i64::from(host_errno()) } else { n });
+    }
     n as isize
 }
 
 unsafe extern "C" fn recv(fd: c_int, buf: *mut c_void, len: usize, flags: c_int) -> isize {
     let Some(raw) = raw_fd(fd) else { compat::abi::set_errno(9); return -1 };
     let n = libc_result(unsafe { sys::bsdRecv(raw, buf, len, message_flags(flags)) } as i64);
-    trace("recv", fd, len, if n < 0 { -i64::from(host_errno()) } else { n });
+    if crate::log::VERBOSE {
+        trace("recv", fd, len, if n < 0 { -i64::from(host_errno()) } else { n });
+    }
     count(n);
     n as isize
 }
@@ -357,7 +366,9 @@ unsafe extern "C" fn sendto(fd: c_int, buf: *const c_void, len: usize, flags: c_
         let to = bsd_address(addr, alen);
         let to = if addr.is_null() { core::ptr::null() } else { to.as_ptr().cast() };
         let n = sys::bsdSendTo(raw, buf, len, message_flags(flags), to, alen);
-        trace("sendto", fd, len, outcome(n as i64));
+        if crate::log::VERBOSE {
+            trace("sendto", fd, len, outcome(n as i64));
+        }
         n
     } as i64) as isize
 }
@@ -365,7 +376,9 @@ unsafe extern "C" fn sendto(fd: c_int, buf: *const c_void, len: usize, flags: c_
 unsafe extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, len: usize, flags: c_int, addr: *mut sys::sockaddr, alen: *mut sys::socklen_t) -> isize {
     let Some(raw) = raw_fd(fd) else { compat::abi::set_errno(9); return -1 };
     let n = libc_result(unsafe { sys::bsdRecvFrom(raw, buf, len, message_flags(flags), addr, alen) } as i64) as isize;
-    trace("recvfrom", fd, len, outcome(n as i64));
+    if crate::log::VERBOSE {
+        trace("recvfrom", fd, len, outcome(n as i64));
+    }
     count(n as i64);
     unsafe { linux_address(addr) };
     n
@@ -375,9 +388,32 @@ unsafe extern "C" fn recvfrom(fd: c_int, buf: *mut c_void, len: usize, flags: c_
 #[repr(C)] struct Msg { name: *mut sys::sockaddr, namelen: sys::socklen_t, iov: *mut Iov, iovlen: usize,
     control: *mut u8, controllen: usize, flags: c_int }
 
+const INLINE_MSG_BUF: usize = 2048;
+
 unsafe extern "C" fn sendmsg(fd: c_int, m: *const Msg, flags: c_int) -> isize {
     let m = unsafe { &*m };
-    let mut data = nxrs::alloc::vec::Vec::new();
+    if m.iovlen == 0 {
+        return unsafe { sendto(fd, core::ptr::null(), 0, flags, m.name, m.namelen) };
+    }
+    if m.iovlen == 1 {
+        let v = unsafe { &*m.iov };
+        return unsafe { sendto(fd, v.base.cast(), v.len, flags, m.name, m.namelen) };
+    }
+    let total: usize = (0..m.iovlen).map(|i| unsafe { (*m.iov.add(i)).len }).sum();
+    if total <= INLINE_MSG_BUF {
+        let mut buf = core::mem::MaybeUninit::<[u8; INLINE_MSG_BUF]>::uninit();
+        let dst = buf.as_mut_ptr().cast::<u8>();
+        let mut pos = 0;
+        for i in 0..m.iovlen {
+            let v = unsafe { &*m.iov.add(i) };
+            if v.len != 0 {
+                unsafe { core::ptr::copy_nonoverlapping(v.base, dst.add(pos), v.len) };
+                pos += v.len;
+            }
+        }
+        return unsafe { sendto(fd, dst.cast(), pos, flags, m.name, m.namelen) };
+    }
+    let mut data = nxrs::alloc::vec::Vec::with_capacity(total);
     for i in 0..m.iovlen {
         let v = unsafe { &*m.iov.add(i) };
         if v.len != 0 { data.extend_from_slice(unsafe { core::slice::from_raw_parts(v.base, v.len) }); }
@@ -409,7 +445,32 @@ unsafe extern "C" fn recvmmsg(fd: c_int, msgs: *mut core::ffi::c_void, n: u32, f
 
 unsafe extern "C" fn recvmsg(fd: c_int, m: *mut Msg, flags: c_int) -> isize {
     let m = unsafe { &mut *m };
+    if m.iovlen == 1 {
+        let v = unsafe { &*m.iov };
+        let n = unsafe { recvfrom(fd, v.base.cast(), v.len, flags, m.name, &mut m.namelen) };
+        if n >= 0 {
+            m.controllen = 0;
+            m.flags = 0;
+        }
+        return n;
+    }
     let total: usize = (0..m.iovlen).map(|i| unsafe { (*m.iov.add(i)).len }).sum();
+    if total <= INLINE_MSG_BUF {
+        let mut buf = core::mem::MaybeUninit::<[u8; INLINE_MSG_BUF]>::uninit();
+        let ptr = buf.as_mut_ptr().cast::<u8>();
+        let n = unsafe { recvfrom(fd, ptr.cast(), total, flags, m.name, &mut m.namelen) };
+        if n < 0 { return n; }
+        let mut done = 0;
+        for i in 0..m.iovlen {
+            let v = unsafe { &*m.iov.add(i) };
+            let take = v.len.min(n as usize - done);
+            if take != 0 { unsafe { core::ptr::copy_nonoverlapping(ptr.add(done), v.base, take) }; }
+            done += take;
+        }
+        m.controllen = 0;
+        m.flags = 0;
+        return n;
+    }
     let mut data = nxrs::alloc::vec![0u8; total];
     let n = unsafe { recvfrom(fd, data.as_mut_ptr().cast(), total, flags, m.name, &mut m.namelen) };
     if n < 0 { return n; }
@@ -428,7 +489,9 @@ unsafe extern "C" fn recvmsg(fd: c_int, m: *mut Msg, flags: c_int) -> isize {
 unsafe extern "C" fn getsockname(fd: c_int, addr: *mut sys::sockaddr, len: *mut sys::socklen_t) -> c_int {
     let Some(raw) = raw_fd(fd) else { compat::abi::set_errno(9); return -1 };
     let r = libc_result(unsafe { sys::bsdGetSockName(raw, addr, len) } as i64) as c_int;
-    trace("getsockname", fd, 0, outcome(r.into()));
+    if crate::log::VERBOSE {
+        trace("getsockname", fd, 0, outcome(r.into()));
+    }
     if r == 0 {
         unsafe { linux_address(addr) };
     }
@@ -438,7 +501,9 @@ unsafe extern "C" fn getsockname(fd: c_int, addr: *mut sys::sockaddr, len: *mut 
 unsafe extern "C" fn getpeername(fd: c_int, addr: *mut sys::sockaddr, len: *mut sys::socklen_t) -> c_int {
     let Some(raw) = raw_fd(fd) else { compat::abi::set_errno(9); return -1 };
     let r = libc_result(unsafe { sys::bsdGetPeerName(raw, addr, len) } as i64) as c_int;
-    trace("getpeername", fd, 0, outcome(r.into()));
+    if crate::log::VERBOSE {
+        trace("getpeername", fd, 0, outcome(r.into()));
+    }
     if r == 0 {
         unsafe { linux_address(addr) };
     }
@@ -476,7 +541,9 @@ unsafe extern "C" fn setsockopt(fd: c_int, level: c_int, name: c_int, value: *co
     };
     let r = libc_result(unsafe { sys::bsdSetSockOpt(raw, level, name, value, len) } as i64) as c_int;
     // arg is level << 16 | name, after translation.
-    trace("setsockopt", fd, (level as usize) << 16 | name as usize, outcome(r.into()));
+    if crate::log::VERBOSE {
+        trace("setsockopt", fd, (level as usize) << 16 | name as usize, outcome(r.into()));
+    }
     r
 }
 
@@ -512,21 +579,38 @@ unsafe extern "C" fn getnameinfo(addr: *const sys::sockaddr, len: sys::socklen_t
 
 /// Linux family numbers, as the engine passes them.
 unsafe extern "C" fn inet_ntop(family: c_int, addr: *const u8, out: *mut u8, len: u32) -> *const u8 {
-    let text = match family {
-        2 => format!("{}", core::net::Ipv4Addr::from(unsafe { addr.cast::<[u8; 4]>().read_unaligned() })),
-        10 => format!("{}", core::net::Ipv6Addr::from(unsafe { addr.cast::<[u8; 16]>().read_unaligned() })),
+    use core::fmt::Write as _;
+    struct StackBuf {
+        bytes: [u8; 46],
+        len: usize,
+    }
+    impl core::fmt::Write for StackBuf {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let src = s.as_bytes();
+            if self.len + src.len() > self.bytes.len() {
+                return Err(core::fmt::Error);
+            }
+            self.bytes[self.len..self.len + src.len()].copy_from_slice(src);
+            self.len += src.len();
+            Ok(())
+        }
+    }
+    let mut text = StackBuf { bytes: [0; 46], len: 0 };
+    let ok = match family {
+        2 => write!(text, "{}", core::net::Ipv4Addr::from(unsafe { addr.cast::<[u8; 4]>().read_unaligned() })).is_ok(),
+        10 => write!(text, "{}", core::net::Ipv6Addr::from(unsafe { addr.cast::<[u8; 16]>().read_unaligned() })).is_ok(),
         _ => {
             compat::abi::set_errno(97); // EAFNOSUPPORT
             return core::ptr::null();
         }
     };
-    if out.is_null() || text.len() >= len as usize {
+    if !ok || out.is_null() || text.len >= len as usize {
         compat::abi::set_errno(28); // ENOSPC
         return core::ptr::null();
     }
     unsafe {
-        core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
-        out.add(text.len()).write(0);
+        core::ptr::copy_nonoverlapping(text.bytes.as_ptr(), out, text.len);
+        out.add(text.len).write(0);
     }
     out
 }

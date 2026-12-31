@@ -1,12 +1,13 @@
 //! File system imports, on libnx's `fsFs*` calls, with Bionic's struct layouts.
 use compat::abi::{self, set_errno};
 use core::ffi::{CStr, c_char};
-use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use nxrs::alloc::{boxed::Box, vec::Vec};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
+use nxrs::alloc::{alloc::{Layout, alloc_zeroed}, boxed::Box};
 use nxrs_sys as sys;
 
 const ENOENT: i32 = 2;
 const EIO: i32 = 5;
+const ENOMEM: i32 = 12;
 const EINVAL: i32 = 22;
 const ERANGE: i32 = 34;
 /// Where relative paths start.
@@ -17,27 +18,32 @@ fn fail(code: i32) -> i32 {
     -1
 }
 
-/// A path as the file system service wants it: absolute, in a full buffer.
-/// # Safety
-/// `path` must be NUL terminated.
-pub unsafe fn sd_path(path: *const c_char) -> Option<Box<[c_char; 0x301]>> {
-    // SAFETY: per the contract.
-    let path = unsafe { CStr::from_ptr(path) }.to_bytes();
-    let path = &compat::path::normalize(path)[..];
-    let mut full = Vec::new();
-    if path.first() != Some(&b'/') {
-        full.extend_from_slice(CWD);
-        full.push(b'/');
-    }
-    full.extend_from_slice(path);
-    if full.len() > 0x300 {
+/// Formats a normalized path into a Horizon `FS_MAX_PATH` stack buffer without heap allocation.
+pub(crate) fn sd_path_from_clean(clean: &[u8]) -> Option<[c_char; 0x301]> {
+    let prefix_len = if clean.first() != Some(&b'/') { CWD.len() + 1 } else { 0 };
+    if prefix_len + clean.len() > 0x300 {
         return None;
     }
-    let mut out: Box<[c_char; 0x301]> = Box::new([0; 0x301]);
-    for (d, s) in out.iter_mut().zip(full) {
-        *d = s as c_char;
+    let mut out = [0 as c_char; 0x301];
+    let dst = out.as_mut_ptr().cast::<u8>();
+    // SAFETY: `prefix_len + clean.len() <= 0x300 < 0x301`, leaving trailing NUL bytes.
+    unsafe {
+        if prefix_len != 0 {
+            core::ptr::copy_nonoverlapping(CWD.as_ptr(), dst, CWD.len());
+            *dst.add(CWD.len()) = b'/';
+        }
+        core::ptr::copy_nonoverlapping(clean.as_ptr(), dst.add(prefix_len), clean.len());
     }
     Some(out)
+}
+
+/// # Safety
+/// `path` must be NUL terminated.
+unsafe fn sd_path_buf(path: *const c_char) -> Option<[c_char; 0x301]> {
+    // SAFETY: per the contract.
+    let path = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let clean = compat::path::normalize(path);
+    sd_path_from_clean(&clean)
 }
 
 fn sd() -> *mut sys::FsFileSystem {
@@ -47,7 +53,7 @@ fn sd() -> *mut sys::FsFileSystem {
 
 /// `Some(true)` for a directory, `None` if the path does not exist.
 pub fn kind(path: &[c_char; 0x301]) -> Option<bool> {
-    // SAFETY: `sd_path` leaves it NUL terminated.
+    // SAFETY: `sd_path_from_clean` leaves it NUL terminated.
     let name = unsafe { CStr::from_ptr(path.as_ptr()) }.to_bytes();
     if crate::ramfs::handles(name) {
         return crate::ramfs::size(name).map(|_| false);
@@ -60,7 +66,7 @@ pub fn kind(path: &[c_char; 0x301]) -> Option<bool> {
 
 /// Directory flag and size, or `None` if the path does not exist.
 fn lookup(path: &[c_char; 0x301]) -> Option<(bool, i64)> {
-    // SAFETY: `sd_path` leaves it NUL terminated.
+    // SAFETY: `sd_path_from_clean` leaves it NUL terminated.
     let name = unsafe { CStr::from_ptr(path.as_ptr()) }.to_bytes();
     if crate::ramfs::handles(name) {
         return crate::ramfs::size(name).map(|size| (false, size));
@@ -162,16 +168,21 @@ pub struct Dirent {
     name: [u8; 256],
 }
 
+const DIR_BATCH: usize = 32;
+
 struct Dir {
     handle: sys::FsDir,
     position: i64,
     entry: Dirent,
+    entries: [sys::FsDirectoryEntry; DIR_BATCH],
+    buffered: usize,
+    index: usize,
 }
 
 macro_rules! with_path {
     ($path:expr, |$p:ident| $body:expr) => {
         // SAFETY: Android callers pass NUL-terminated paths.
-        match unsafe { sd_path($path) } {
+        match unsafe { sd_path_buf($path) } {
             Some($p) => $body,
             None => fail(EINVAL),
         }
@@ -230,6 +241,15 @@ unsafe fn fill_procfs(out: *mut StatFs) {
 }
 
 unsafe fn sd_space() -> Option<(u64, u64)> {
+    const TTL_NS: u64 = 5_000_000_000;
+    static UPDATED_NS: AtomicU64 = AtomicU64::new(0);
+    static CACHED_TOTAL: AtomicU64 = AtomicU64::new(0);
+    static CACHED_FREE: AtomicU64 = AtomicU64::new(0);
+    let now = compat::Host::monotonic_ns(&crate::HOST);
+    let updated = UPDATED_NS.load(Acquire);
+    if updated != 0 && now.saturating_sub(updated) < TTL_NS {
+        return Some((CACHED_TOTAL.load(Relaxed), CACHED_FREE.load(Relaxed)));
+    }
     let mut total = 0i64;
     let mut free = 0i64;
     // SAFETY: valid libnx calls.
@@ -239,7 +259,15 @@ unsafe fn sd_space() -> Option<(u64, u64)> {
             && sys::fsFsGetTotalSpace(fs, c"/".as_ptr(), &mut total) == 0
             && sys::fsFsGetFreeSpace(fs, c"/".as_ptr(), &mut free) == 0
     };
-    (ok && total >= 0 && free >= 0).then_some((total as u64, free as u64))
+    if ok && total >= 0 && free >= 0 {
+        let (total, free) = (total as u64, free as u64);
+        CACHED_TOTAL.store(total, Relaxed);
+        CACHED_FREE.store(free, Relaxed);
+        UPDATED_NS.store(now.max(1), Release);
+        Some((total, free))
+    } else {
+        None
+    }
 }
 
 fn fill_sd_fs(out: *mut StatFs, total: u64, free: u64) {
@@ -301,32 +329,29 @@ pub(crate) unsafe extern "C" fn fstatfs(fd: i32, out: *mut StatFs) -> i32 {
 }
 
 unsafe extern "C" fn stat(path: *const c_char, out: *mut Stat) -> i32 {
-    // Fake `/proc` files report their text length.
-    if !path.is_null() {
-        // SAFETY: NUL-terminated path from the caller.
-        let name = unsafe { CStr::from_ptr(path) }.to_bytes();
-        let clean = compat::path::normalize(name);
-        if let Some(size) = crate::shim::procfs_size(&clean) {
-            fill(out, false, size as i64, crate::host::path_inode(&clean));
-            return 0;
-        }
+    if path.is_null() {
+        return fail(EINVAL);
     }
-    with_path!(path, |p| {
-        let found = lookup(&p);
-        // SAFETY: NUL-terminated path.
-        let name = unsafe { CStr::from_ptr(path) }.to_bytes();
-        crate::trace::file("stat", name, format_args!("{found:?} (directory, size)"));
-        match found {
-            Some((dir, size)) => {
-                // SAFETY: NUL-terminated path.
-                let name = unsafe { CStr::from_ptr(path) }.to_bytes();
-                let clean = compat::path::normalize(name);
-                fill(out, dir, size, crate::host::path_inode(&clean));
-                0
-            }
-            None => fail(ENOENT),
+    // SAFETY: NUL-terminated path from the caller.
+    let name = unsafe { CStr::from_ptr(path) }.to_bytes();
+    let clean = compat::path::normalize(name);
+    // Fake `/proc` files report their text length.
+    if let Some(size) = crate::shim::procfs_size(&clean) {
+        fill(out, false, size as i64, crate::host::path_inode(&clean));
+        return 0;
+    }
+    let Some(p) = sd_path_from_clean(&clean) else {
+        return fail(EINVAL);
+    };
+    let found = crate::slow::path("stat", &clean, || lookup(&p));
+    crate::trace::file("stat", name, format_args!("{found:?} (directory, size)"));
+    match found {
+        Some((dir, size)) => {
+            fill(out, dir, size, crate::host::path_inode(&clean));
+            0
         }
-    })
+        None => fail(ENOENT),
+    }
 }
 
 unsafe extern "C" fn statvfs(path: *const c_char, out: *mut StatVfs) -> i32 {
@@ -396,21 +421,42 @@ fn descriptor_size(fd: i32) -> i64 {
     end
 }
 
+fn cached_fn(cache: &AtomicUsize, resolve: impl FnOnce() -> u64) -> usize {
+    let addr = cache.load(Relaxed);
+    if addr != 0 {
+        return addr;
+    }
+    let resolved = resolve() as usize;
+    if resolved != 0 {
+        cache.store(resolved, Relaxed);
+    }
+    resolved
+}
+
 /// # Safety
 /// No pointers are involved.
 unsafe fn seek(fd: i32, off: i64, whence: u64) -> i64 {
+    static LSEEK: AtomicUsize = AtomicUsize::new(0);
+    let addr = cached_fn(&LSEEK, || compat::resolve("lseek").unwrap_or(0));
     let f: unsafe extern "C" fn(u64, u64, u64) -> i64 =
         // SAFETY: `lseek` in compat has this signature.
-        unsafe { core::mem::transmute(compat::resolve("lseek").unwrap_or(0) as *const u8) };
+        unsafe { core::mem::transmute(addr as *const u8) };
     // SAFETY: as above.
     unsafe { f(fd as u64, off as u64, whence) }
 }
 
 /// Calls compat's `read` or `write`.
 unsafe fn transfer(name: &str, fd: i32, buf: *mut u8, len: usize) -> i64 {
+    static READ: AtomicUsize = AtomicUsize::new(0);
+    static WRITE: AtomicUsize = AtomicUsize::new(0);
+    let addr = match name {
+        "read" => cached_fn(&READ, || abi_address("read")),
+        "write" => cached_fn(&WRITE, || abi_address("write")),
+        _ => abi_address(name) as usize,
+    };
     let f: unsafe extern "C" fn(u64, u64, u64) -> i64 =
         // SAFETY: both have this signature.
-        unsafe { core::mem::transmute(abi_address(name) as *const u8) };
+        unsafe { core::mem::transmute(addr as *const u8) };
     // SAFETY: the caller's buffer.
     unsafe { f(fd as u64, buf as u64, len as u64) }
 }
@@ -422,7 +468,7 @@ fn abi_address(name: &str) -> u64 {
 }
 
 unsafe extern "C" fn fstat(fd: i32, out: *mut Stat) -> i32 {
-    let size = descriptor_size(fd);
+    let size = crate::host::fstat_size(fd).unwrap_or_else(|| descriptor_size(fd));
     if size < 0 {
         return -1;
     }
@@ -433,7 +479,7 @@ unsafe extern "C" fn fstat(fd: i32, out: *mut Stat) -> i32 {
 /// Serialises the seek, transfer, seek sequence of positional I/O.
 static POSITION: [compat::sync::Mutex; 16] = [const { compat::sync::Mutex::new() }; 16];
 
-fn positional<R>(fd: i32, run: impl FnOnce() -> R) -> R {
+pub(crate) fn positional<R>(fd: i32, run: impl FnOnce() -> R) -> R {
     let lock = &POSITION[fd as usize % POSITION.len()];
     lock.lock(&crate::HOST, 0);
     let result = run();
@@ -453,6 +499,9 @@ unsafe extern "C" fn fsync(fd: i32) -> i32 {
 }
 
 unsafe extern "C" fn pread(fd: i32, buf: *mut u8, len: usize, at: i64) -> i64 {
+    if let Some(n) = unsafe { crate::host::pread_file(fd, buf, len, at) } {
+        return n;
+    }
     // SAFETY: the caller's buffer; the position is restored afterwards.
     positional(fd, || unsafe {
         let here = seek(fd, 0, 1);
@@ -466,6 +515,9 @@ unsafe extern "C" fn pread(fd: i32, buf: *mut u8, len: usize, at: i64) -> i64 {
 }
 
 unsafe extern "C" fn pwrite(fd: i32, buf: *mut u8, len: usize, at: i64) -> i64 {
+    if let Some(n) = unsafe { crate::host::pwrite_file(fd, buf, len, at) } {
+        return n;
+    }
     // SAFETY: the caller's buffer; the position is restored afterwards.
     positional(fd, || unsafe {
         let here = seek(fd, 0, 1);
@@ -479,12 +531,41 @@ unsafe extern "C" fn pwrite(fd: i32, buf: *mut u8, len: usize, at: i64) -> i64 {
 }
 
 unsafe extern "C" fn writev(fd: i32, parts: *const [usize; 2], count: i32) -> i64 {
+    let count = count.max(0) as usize;
+    if count == 0 {
+        return 0;
+    }
+    if crate::network::raw_fd(fd).is_some() {
+        const INLINE: usize = 2048;
+        let total_len: usize = (0..count).map(|i| unsafe { (*parts.add(i))[1] }).sum();
+        if count > 1 && total_len <= INLINE {
+            let mut buf = core::mem::MaybeUninit::<[u8; INLINE]>::uninit();
+            let dst = buf.as_mut_ptr().cast::<u8>();
+            let mut pos = 0;
+            for i in 0..count {
+                // SAFETY: an array of `count` iovecs.
+                let [base, len] = unsafe { *parts.add(i) };
+                if len != 0 {
+                    unsafe { core::ptr::copy_nonoverlapping(base as *const u8, dst.add(pos), len) };
+                    pos += len;
+                }
+            }
+            let n = unsafe { crate::network::transmit(fd, dst, pos) };
+            return if n < 0 { i64::from(fail((-n) as i32)) } else { n };
+        }
+    }
+    let direct_host = crate::host::has_fd(fd) || crate::network::raw_fd(fd).is_some();
     let mut total = 0;
-    for i in 0..count.max(0) as usize {
+    for i in 0..count {
         // SAFETY: an array of `count` iovecs.
         let [base, len] = unsafe { *parts.add(i) };
         // SAFETY: each iovec describes a readable buffer.
-        let n = unsafe { transfer("write", fd, base as *mut u8, len) };
+        let n = if direct_host {
+            let r = compat::Host::write_file(&crate::HOST, fd as u64, base as *const u8, len);
+            if r < 0 { i64::from(fail((-r) as i32)) } else { r }
+        } else {
+            unsafe { transfer("write", fd, base as *mut u8, len) }
+        };
         if n < 0 {
             return if total == 0 { -1 } else { total };
         }
@@ -501,11 +582,11 @@ unsafe extern "C" fn access(path: *const c_char, _mode: i32) -> i32 {
             return 0;
         }
     }
-    with_path!(path, |p| if lookup(&p).is_some() { 0 } else { fail(ENOENT) })
+    with_path!(path, |p| if kind(&p).is_some() { 0 } else { fail(ENOENT) })
 }
 
 unsafe extern "C" fn mkdir(path: *const c_char, _mode: u32) -> i32 {
-    with_path!(path, |p| if lookup(&p).is_some() {
+    with_path!(path, |p| if kind(&p).is_some() {
         fail(17) // EEXIST
     } else {
         // SAFETY: full-size path buffer.
@@ -514,14 +595,14 @@ unsafe extern "C" fn mkdir(path: *const c_char, _mode: u32) -> i32 {
 }
 
 unsafe extern "C" fn unlink(path: *const c_char) -> i32 {
-    with_path!(path, |p| match lookup(&p) {
-        // SAFETY: `sd_path` leaves it NUL terminated.
+    with_path!(path, |p| match kind(&p) {
+        // SAFETY: `sd_path_from_clean` leaves it NUL terminated.
         Some(_) if crate::ramfs::handles(unsafe { CStr::from_ptr(p.as_ptr()) }.to_bytes()) => {
             crate::ramfs::unlink(unsafe { CStr::from_ptr(p.as_ptr()) }.to_bytes());
             0
         }
         // SAFETY: full-size path buffer.
-        Some((false, _)) => status(unsafe { sys::fsFsDeleteFile(sd(), p.as_ptr()) }),
+        Some(false) => status(unsafe { sys::fsFsDeleteFile(sd(), p.as_ptr()) }),
         _ => fail(ENOENT),
     })
 }
@@ -544,10 +625,10 @@ unsafe extern "C" fn rename(from: *const c_char, to: *const c_char) -> i32 {
 }
 
 unsafe fn rename_path(from: *const c_char, to: *const c_char) -> i32 {
-    with_path!(from, |a| with_path!(to, |b| match lookup(&a) {
+    with_path!(from, |a| with_path!(to, |b| match kind(&a) {
         // SAFETY: full-size path buffers for all calls.
-        Some((true, _)) => status(unsafe { sys::fsFsRenameDirectory(sd(), a.as_ptr(), b.as_ptr()) }),
-        Some((false, _)) => {
+        Some(true) => status(unsafe { sys::fsFsRenameDirectory(sd(), a.as_ptr(), b.as_ptr()) }),
+        Some(false) => {
             unsafe { sys::fsFsDeleteFile(sd(), b.as_ptr()) };
             status(unsafe { sys::fsFsRenameFile(sd(), a.as_ptr(), b.as_ptr()) })
         }
@@ -557,12 +638,18 @@ unsafe fn rename_path(from: *const c_char, to: *const c_char) -> i32 {
 
 unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
     // SAFETY: NUL-terminated path.
-    let Some(p) = (unsafe { sd_path(path) }) else {
+    let Some(p) = (unsafe { sd_path_buf(path) }) else {
         set_errno(EINVAL);
         return core::ptr::null_mut();
     };
-    // SAFETY: zero is a valid unopened handle and dirent.
-    let mut dir: Box<Dir> = unsafe { Box::new(core::mem::zeroed()) };
+    // Allocate directly zeroed on the heap so the batched entry array never touches the stack.
+    // SAFETY: zero is a valid unopened handle, dirent, and FsDirectoryEntry array.
+    let raw = unsafe { alloc_zeroed(Layout::new::<Dir>()) }.cast::<Dir>();
+    if raw.is_null() {
+        set_errno(ENOMEM);
+        return core::ptr::null_mut();
+    }
+    let mut dir: Box<Dir> = unsafe { Box::from_raw(raw) };
     // 3 reads both directories and files.
     // SAFETY: full-size path buffer.
     if unsafe { sys::fsFsOpenDirectory(sd(), p.as_ptr(), 3, &mut dir.handle) } != 0 {
@@ -580,13 +667,26 @@ unsafe extern "C" fn opendir(path: *const c_char) -> *mut Dir {
 unsafe extern "C" fn readdir(dir: *mut Dir) -> *mut Dirent {
     // SAFETY: from `opendir`.
     let dir = unsafe { &mut *dir };
-    // SAFETY: zero is a valid entry.
-    let mut found: Box<sys::FsDirectoryEntry> = unsafe { Box::new(core::mem::zeroed()) };
-    let mut count = 0;
-    // SAFETY: room for one entry.
-    if unsafe { sys::fsDirRead(&mut dir.handle, &mut count, 1, &mut *found) } != 0 || count == 0 {
-        return core::ptr::null_mut();
+    if dir.index >= dir.buffered {
+        let mut count = 0;
+        // SAFETY: room for `DIR_BATCH` entries.
+        if unsafe {
+            sys::fsDirRead(
+                &mut dir.handle,
+                &mut count,
+                DIR_BATCH,
+                dir.entries.as_mut_ptr(),
+            )
+        } != 0
+            || count <= 0
+        {
+            return core::ptr::null_mut();
+        }
+        dir.buffered = (count as usize).min(DIR_BATCH);
+        dir.index = 0;
     }
+    let found = &dir.entries[dir.index];
+    dir.index += 1;
     dir.position += 1;
     let e = &mut dir.entry;
     e.ino = dir.position as u64;
@@ -594,10 +694,12 @@ unsafe extern "C" fn readdir(dir: *mut Dir) -> *mut Dirent {
     e.reclen = size_of::<Dirent>() as u16;
     // DT_DIR is 4, DT_REG is 8.
     e.kind = if i32::from(found.type_) == sys::FsDirEntryType_FsDirEntryType_Dir as i32 { 4 } else { 8 };
-    e.name = [0; 256];
-    for (d, s) in e.name[..255].iter_mut().zip(found.name.iter()) {
-        *d = *s as u8;
+    let mut len = 0;
+    while len < 255 && found.name[len] != 0 {
+        e.name[len] = found.name[len] as u8;
+        len += 1;
     }
+    e.name[len] = 0;
     e
 }
 
@@ -624,8 +726,8 @@ unsafe extern "C" fn getcwd(out: *mut u8, len: usize) -> *mut u8 {
 /// Paths are not normalised; there are no links to resolve.
 unsafe extern "C" fn realpath(path: *const c_char, out: *mut c_char) -> *mut c_char {
     // SAFETY: NUL-terminated path.
-    match unsafe { sd_path(path) } {
-        Some(p) if lookup(&p).is_some() => {
+    match unsafe { sd_path_buf(path) } {
+        Some(p) if kind(&p).is_some() => {
             let out = if out.is_null() {
                 unsafe extern "C" {
                     fn malloc(n: usize) -> *mut c_char;
@@ -711,5 +813,5 @@ pub fn resolve(name: &str) -> Option<u64> {
 }
 
 pub fn exists(path: &[c_char; 0x301]) -> bool {
-    lookup(path).is_some()
+    kind(path).is_some()
 }

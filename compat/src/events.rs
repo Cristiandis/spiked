@@ -65,7 +65,23 @@ struct Looper {
     woken: bool,
 }
 
+/// What a sleeping thread waits for.
+enum Watching {
+    One(i32),
+    Epoll(i32),
+    Poll(Vec<i32>),
+    Looper(u32),
+}
+
+struct Waiter {
+    /// On the sleeper's stack. It takes itself off the list, under the lock,
+    /// before it returns.
+    word: *const AtomicU32,
+    on: Watching,
+}
+
 struct State {
+    waiters: Vec<Waiter>,
     files: BTreeMap<i32, Entry>,
     pipes: BTreeMap<u32, Pipe>,
     next_pipe: u32,
@@ -82,14 +98,13 @@ unsafe impl Sync for Shared {}
 static SHARED: Shared = Shared {
     lock: Mutex::new(),
     state: UnsafeCell::new(State {
+        waiters: Vec::new(),
         files: BTreeMap::new(),
         pipes: BTreeMap::new(),
         next_pipe: 0,
         loopers: BTreeMap::new(),
     }),
 };
-/// Bumped whenever something may have become ready; sleepers wait on it.
-static SIGNAL: AtomicU32 = AtomicU32::new(0);
 
 fn with<R>(host: &dyn Host, f: impl FnOnce(&mut State) -> R) -> R {
     SHARED.lock.lock(host, 0);
@@ -99,15 +114,47 @@ fn with<R>(host: &dyn Host, f: impl FnOnce(&mut State) -> R) -> R {
     r
 }
 
-fn notify(host: &dyn Host) {
-    SIGNAL.fetch_add(1, Release);
-    host.wake(&SIGNAL, u32::MAX);
+impl State {
+    /// Wakes the sleepers that `concerned` picks. Waking everybody for every
+    /// change made each idle thread scan its descriptors, sockets included.
+    fn wake(&self, host: &dyn Host, concerned: impl Fn(&Watching) -> bool) {
+        for waiter in self.waiters.iter().filter(|w| concerned(&w.on)) {
+            // SAFETY: on the list, so its owner has not returned.
+            let word = unsafe { &*waiter.word };
+            word.fetch_add(1, Release);
+            host.wake(word, u32::MAX);
+        }
+    }
+
+    /// `fd` changed: wakes whoever watches it.
+    fn changed(&self, host: &dyn Host, fd: i32) {
+        self.wake(host, |on| match on {
+            Watching::One(one) => *one == fd,
+            Watching::Epoll(ep) => {
+                *ep == fd
+                    || matches!(self.files.get(ep),
+                        Some(Entry { kind: Kind::Epoll(set), .. }) if set.contains_key(&fd))
+            }
+            Watching::Poll(fds) => fds.contains(&fd),
+            Watching::Looper(id) => {
+                self.loopers.get(id).is_some_and(|l| l.watches.contains_key(&fd))
+            }
+        });
+    }
+
+    /// Puts the caller on the list and returns the value to `sleep` on. Called in
+    /// the locked step that found nothing ready, so no change can slip between.
+    fn enlist(&mut self, word: &AtomicU32, on: Watching) -> u32 {
+        self.waiters.push(Waiter { word, on });
+        word.load(Relaxed)
+    }
 }
 
-/// Sleeps until a notification, `deadline` (monotonic) or `slice`.
-fn pause(host: &dyn Host, seen: u32, deadline: Option<u64>, slice: u64) {
+/// Sleeps after `enlist` until a change, `deadline` (monotonic) or `slice`.
+fn sleep(host: &dyn Host, word: &AtomicU32, seen: u32, deadline: Option<u64>, slice: u64) {
     let left = deadline.map_or(u64::MAX, |d| d.saturating_sub(host.monotonic_ns()));
-    host.wait(&SIGNAL, seen, Some(left.min(slice)));
+    host.wait(word, seen, Some(left.min(slice)));
+    with(host, |s| s.waiters.retain(|w| !core::ptr::eq(w.word, word)));
 }
 
 fn insert(s: &mut State, kind: Kind, flags: u32) -> i32 {
@@ -155,7 +202,7 @@ pub fn timer_set(
     interval: u64,
 ) -> Result<(), i32> {
     let (mono, real) = (host.monotonic_ns(), host.realtime_ns());
-    let r = with(host, |s| {
+    with(host, |s| {
         let Some(Entry { kind: Kind::Timer { next, interval: i, expired, realtime }, .. }) =
             s.files.get_mut(&fd)
         else {
@@ -169,10 +216,9 @@ pub fn timer_set(
         *next = (value != 0).then(|| mono.saturating_add(delay));
         *i = interval;
         *expired = 0;
+        s.changed(host, fd);
         Ok(())
-    });
-    notify(host);
-    r
+    })
 }
 
 fn expire(entry: &mut Entry, now: u64) {
@@ -261,10 +307,10 @@ fn idle_slice(
 /// # Safety
 /// `out` must be writable for `len` bytes.
 pub unsafe fn read(host: &dyn Host, fd: i32, out: *mut u8, len: usize) -> Option<Result<u64, i32>> {
+    let word = AtomicU32::new(0);
     loop {
-        let seen = SIGNAL.load(Acquire);
         let now = host.monotonic_ns();
-        let (result, nonblock) = with(host, |s| {
+        let (result, seen) = with(host, |s| {
             let entry = s.files.get_mut(&fd)?;
             expire(entry, now);
             let nonblock = entry.flags & NONBLOCK != 0;
@@ -306,12 +352,12 @@ pub unsafe fn read(host: &dyn Host, fd: i32, out: *mut u8, len: usize) -> Option
                 },
                 _ => Err(EBADF),
             };
-            Some((Some(result), nonblock))
-        })
-        .unwrap_or((None, false));
-        match result {
-            Some(Err(EAGAIN)) if !nonblock => pause(host, seen, None, 10_000_000),
-            other => return other,
+            let blocks = result == Err(EAGAIN) && !nonblock;
+            Some((result, blocks.then(|| s.enlist(&word, Watching::One(fd)))))
+        })?;
+        match seen {
+            Some(seen) => sleep(host, &word, seen, None, 10_000_000),
+            None => return Some(result),
         }
     }
 }
@@ -321,9 +367,11 @@ pub unsafe fn read(host: &dyn Host, fd: i32, out: *mut u8, len: usize) -> Option
 /// # Safety
 /// `data` must be readable for `len` bytes.
 pub unsafe fn write(host: &dyn Host, fd: i32, data: *const u8, len: usize) -> Option<Result<u64, i32>> {
-    let r = with(host, |s| {
+    with(host, |s| {
         let entry = s.files.get_mut(&fd)?;
-        Some(match &mut entry.kind {
+        // The descriptor that has something to read now.
+        let mut ready = None;
+        let result = match &mut entry.kind {
             Kind::Event { count, .. } => {
                 if len < 8 {
                     Err(EINVAL)
@@ -332,6 +380,7 @@ pub unsafe fn write(host: &dyn Host, fd: i32, data: *const u8, len: usize) -> Op
                     let add = unsafe { data.cast::<u64>().read_unaligned() };
                     *count = count.saturating_add(add);
                     entry.changes += 1;
+                    ready = Some(fd);
                     Ok(8)
                 }
             }
@@ -341,9 +390,10 @@ pub unsafe fn write(host: &dyn Host, fd: i32, data: *const u8, len: usize) -> Op
                     Some(p) if !p.reader_closed => {
                         // SAFETY: per the contract.
                         p.data.extend(unsafe { core::slice::from_raw_parts(data, len) });
-                        for e in s.files.values_mut() {
+                        for (&reader, e) in s.files.iter_mut() {
                             if matches!(e.kind, Kind::PipeRead(other) if other == id) {
                                 e.changes += 1;
+                                ready = Some(reader);
                             }
                         }
                         Ok(len as u64)
@@ -352,17 +402,17 @@ pub unsafe fn write(host: &dyn Host, fd: i32, data: *const u8, len: usize) -> Op
                 }
             }
             _ => Err(EBADF),
-        })
-    });
-    if r.is_some() {
-        notify(host);
-    }
-    r
+        };
+        if let Some(ready) = ready {
+            s.changed(host, ready);
+        }
+        Some(result)
+    })
 }
 
 /// False if `fd` is not one of ours.
 pub fn close(host: &dyn Host, fd: i32) -> bool {
-    let closed = with(host, |s| {
+    with(host, |s| {
         let Some(entry) = s.files.remove(&fd) else { return false };
         match entry.kind {
             Kind::PipeRead(id) => s.pipes.entry(id).or_default().reader_closed = true,
@@ -376,12 +426,9 @@ pub fn close(host: &dyn Host, fd: i32) -> bool {
                 set.remove(&fd);
             }
         }
+        s.wake(host, |_| true);
         true
-    });
-    if closed {
-        notify(host);
-    }
-    closed
+    })
 }
 
 /// Linux drops a closed descriptor from every epoll set and looper. This does
@@ -389,16 +436,20 @@ pub fn close(host: &dyn Host, fd: i32) -> bool {
 /// reused at once: a stale entry makes the next `EPOLL_CTL_ADD` fail.
 pub fn forget(host: &dyn Host, fd: i32) {
     with(host, |s| {
+        let mut watched = false;
         for e in s.files.values_mut() {
             if let Kind::Epoll(set) = &mut e.kind {
-                set.remove(&fd);
+                watched |= set.remove(&fd).is_some();
             }
         }
         for looper in s.loopers.values_mut() {
-            looper.watches.remove(&fd);
+            watched |= looper.watches.remove(&fd).is_some();
+        }
+        // Ordinary files come through here too, and nobody waits for those.
+        if watched {
+            s.wake(host, |_| true);
         }
     });
-    notify(host);
 }
 
 pub fn status_flags(host: &dyn Host, fd: i32, set: Option<u32>) -> Option<u32> {
@@ -418,12 +469,12 @@ pub fn epoll_create(host: &dyn Host) -> i32 {
 
 /// `op`: 1 add, 2 delete, 3 modify.
 pub fn epoll_ctl(host: &dyn Host, ep: i32, op: i32, fd: i32, events: u32, data: u64) -> Result<(), i32> {
-    let r = with(host, |s| {
+    with(host, |s| {
         let Some(Entry { kind: Kind::Epoll(set), .. }) = s.files.get_mut(&ep) else {
             return Err(EBADF);
         };
         let interest = Interest { events, data, seen: None, disabled: false };
-        match (op, set.contains_key(&fd)) {
+        let result = match (op, set.contains_key(&fd)) {
             (1, true) => Err(EEXIST),
             (1, false) | (3, true) => {
                 set.insert(fd, interest);
@@ -435,10 +486,10 @@ pub fn epoll_ctl(host: &dyn Host, ep: i32, op: i32, fd: i32, events: u32, data: 
             }
             (2 | 3, false) => Err(ENOENT),
             _ => Err(EINVAL),
-        }
-    });
-    notify(host);
-    r
+        };
+        s.changed(host, ep);
+        result
+    })
 }
 
 /// AArch64's `struct epoll_event` (not packed, unlike x86).
@@ -451,6 +502,10 @@ pub struct EpollEvent {
 
 fn deadline(host: &dyn Host, timeout_ns: Option<u64>) -> Option<u64> {
     timeout_ns.map(|t| host.monotonic_ns().saturating_add(t))
+}
+
+fn past(host: &dyn Host, deadline: Option<u64>) -> bool {
+    deadline.is_some_and(|d| host.monotonic_ns() >= d)
 }
 
 /// # Safety
@@ -466,8 +521,8 @@ pub unsafe fn epoll_wait(
         return Err(EINVAL);
     }
     let end = deadline(host, timeout_ns);
+    let word = AtomicU32::new(0);
     loop {
-        let seen = SIGNAL.load(Acquire);
         let now = host.monotonic_ns();
         let sockets = scan_sockets(host, |s| match s.files.get(&ep) {
             Some(Entry { kind: Kind::Epoll(set), .. }) => set
@@ -504,13 +559,14 @@ pub unsafe fn epoll_wait(
             if let Some(Entry { kind: Kind::Epoll(slot), .. }) = s.files.get_mut(&ep) {
                 *slot = set;
             }
-            Ok((n as u64, slice))
+            let done = n != 0 || past(host, end);
+            Ok((n as u64, slice, (!done).then(|| s.enlist(&word, Watching::Epoll(ep)))))
         })?;
-        let (found, slice) = found;
-        if found != 0 || end.is_some_and(|d| host.monotonic_ns() >= d) {
-            return Ok(found);
+        let (found, slice, seen) = found;
+        match seen {
+            Some(seen) => sleep(host, &word, seen, end, slice),
+            None => return Ok(found),
         }
-        pause(host, seen, end, slice);
     }
 }
 
@@ -531,13 +587,13 @@ pub unsafe fn poll(host: &dyn Host, fds: *mut PollFd, count: usize, timeout_ns: 
         unsafe { core::slice::from_raw_parts_mut(fds, count) }
     };
     let end = deadline(host, timeout_ns);
+    let word = AtomicU32::new(0);
     loop {
-        let seen = SIGNAL.load(Acquire);
         let now = host.monotonic_ns();
         let sockets = scan_sockets(host, |_| {
             entries.iter().map(|p| (p.fd, p.events as u32)).collect()
         });
-        let (ready, slice) = with(host, |s| {
+        let (ready, slice, seen) = with(host, |s| {
             let mut n = 0;
             for p in entries.iter_mut() {
                 p.revents = 0;
@@ -546,12 +602,15 @@ pub unsafe fn poll(host: &dyn Host, fds: *mut PollFd, count: usize, timeout_ns: 
                 }
                 n += u64::from(p.revents != 0);
             }
-            (n, idle_slice(s, &sockets, entries.iter().map(|p| p.fd), now))
+            let slice = idle_slice(s, &sockets, entries.iter().map(|p| p.fd), now);
+            let done = n != 0 || past(host, end);
+            let on = || Watching::Poll(entries.iter().map(|p| p.fd).collect());
+            (n, slice, (!done).then(|| s.enlist(&word, on())))
         });
-        if ready != 0 || end.is_some_and(|d| host.monotonic_ns() >= d) {
-            return ready;
+        match seen {
+            Some(seen) => sleep(host, &word, seen, end, slice),
+            None => return ready,
         }
-        pause(host, seen, end, slice);
     }
 }
 
@@ -588,10 +647,11 @@ pub fn looper_add(
 ) -> i32 {
     let watch = Watch { ident, events, callback, data };
     let ok = with(host, |s| {
-        s.loopers.get_mut(&(looper as u32)).map(|l| l.watches.insert(fd, watch))
-    })
-    .is_some();
-    notify(host);
+        let id = looper as u32;
+        let added = s.loopers.get_mut(&id).map(|l| l.watches.insert(fd, watch)).is_some();
+        s.wake(host, |on| matches!(on, Watching::Looper(l) if *l == id));
+        added
+    });
     if ok { 1 } else { -1 }
 }
 
@@ -610,8 +670,8 @@ pub fn looper_wake(host: &dyn Host, looper: u64) {
         if let Some(l) = s.loopers.get_mut(&(looper as u32)) {
             l.woken = true;
         }
+        s.wake(host, |on| matches!(on, Watching::Looper(l) if *l == looper as u32));
     });
-    notify(host);
 }
 
 fn looper_wanted(events: i32) -> u32 {
@@ -637,8 +697,8 @@ pub unsafe fn looper_poll(
 ) -> i32 {
     let id = thread::id(host);
     let end = deadline(host, u64::try_from(timeout_ms).ok().map(|ms| ms * 1_000_000));
+    let word = AtomicU32::new(0);
     loop {
-        let seen = SIGNAL.load(Acquire);
         let now = host.monotonic_ns();
         let sockets = scan_sockets(host, |s| {
             s.loopers.get(&id).map_or_else(Vec::new, |l| {
@@ -659,9 +719,10 @@ pub unsafe fn looper_poll(
                     (ready != 0).then(|| (fd, w, to_looper(ready)))
                 })
                 .collect::<Vec<_>>();
-            Ok((ready, slice))
+            let done = !ready.is_empty() || past(host, end);
+            Ok((ready, slice, (!done).then(|| s.enlist(&word, Watching::Looper(id)))))
         });
-        let (ready, slice) = match step {
+        let (ready, slice, seen) = match step {
             Ok(r) => r,
             Err(code) => return code,
         };
@@ -695,9 +756,9 @@ pub unsafe fn looper_poll(
             }
             return w.ident;
         }
-        if end.is_some_and(|d| host.monotonic_ns() >= d) {
-            return POLL_TIMEOUT;
+        match seen {
+            Some(seen) => sleep(host, &word, seen, end, slice),
+            None => return POLL_TIMEOUT,
         }
-        pause(host, seen, end, slice);
     }
 }

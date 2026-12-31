@@ -8,6 +8,9 @@ const STATE: u32 = 3;
 const RECURSIVE: u32 = 0x4000;
 const ERRORCHECK: u32 = 0x8000;
 const TYPE: u32 = RECURSIVE | ERRORCHECK;
+/// Looks at a held lock this often before sleeping: about two microseconds, less
+/// than a trip through the kernel. Most locks are held for less than that.
+const SPINS: u32 = 64;
 
 #[repr(C)]
 pub struct Mutex {
@@ -64,7 +67,7 @@ impl Mutex {
             return r;
         }
         let t = self.kind();
-        if self.word.compare_exchange(t, t | 1, Acquire, Relaxed).is_err() {
+        if self.word.compare_exchange(t, t | 1, Acquire, Relaxed).is_err() && !self.spin(t) {
             // State 2 means "somebody may be sleeping".
             while self.word.swap(t | 2, Acquire) & STATE != 0 {
                 host.wait(&self.word, t | 2, None);
@@ -72,6 +75,19 @@ impl Mutex {
         }
         self.owner.store(me, Relaxed);
         0
+    }
+
+    /// Tries to get the lock without sleeping. Gives up at once if somebody
+    /// already sleeps, because the holder is slow then.
+    fn spin(&self, t: u32) -> bool {
+        for _ in 0..SPINS {
+            match self.word.load(Relaxed) & STATE {
+                0 if self.word.compare_exchange(t, t | 1, Acquire, Relaxed).is_ok() => return true,
+                0 | 1 => core::hint::spin_loop(),
+                _ => return false,
+            }
+        }
+        false
     }
 
     pub fn unlock(&self, host: &dyn Host, me: u32) -> i32 {

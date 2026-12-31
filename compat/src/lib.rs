@@ -22,7 +22,9 @@ macro_rules! exports {
 }
 
 pub mod abi;
+pub mod cow;
 pub mod events;
+pub mod journal;
 pub mod libc;
 pub mod mem;
 pub mod objects;
@@ -54,6 +56,8 @@ pub trait Host: Sync {
     fn set_thread_pointer(&self, value: u64);
     /// Starts a detached native thread running `entry`.
     fn spawn(&self, stack: usize, entry: alloc::boxed::Box<dyn FnOnce() + Send>) -> bool;
+    /// Applies a Linux nice value to the calling thread.
+    fn set_nice(&self, _nice: i32) {}
     fn random(&self, out: &mut [u8]);
     /// Ends the process: Android code called abort or exit and must not resume.
     fn terminate(&self, why: &str) -> !;

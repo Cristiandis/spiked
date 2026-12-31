@@ -369,3 +369,103 @@ fn an_idle_wait_still_wakes_for_a_timer() {
     events::close(&HOST, timer);
     events::close(&HOST, ep);
 }
+
+/// Readers and writers from many threads. The old unlock could wipe out a lock
+/// taken a moment earlier, or leave the word locked for good.
+#[test]
+fn rwlock_excludes_under_load() {
+    use compat::objects::{read_lock, rw_unlock, write_lock};
+    use std::sync::atomic::{AtomicI32, Ordering::SeqCst};
+    static RW: AtomicU32 = AtomicU32::new(0);
+    static INSIDE: AtomicI32 = AtomicI32::new(0);
+    let threads: Vec<_> = (0..8)
+        .map(|n| {
+            std::thread::spawn(move || {
+                for i in 0..20_000 {
+                    if (i + n) % 4 == 0 {
+                        write_lock(&HOST, &RW, true);
+                        assert_eq!(INSIDE.swap(-1000, SeqCst), 0);
+                        INSIDE.store(0, SeqCst);
+                    } else {
+                        read_lock(&HOST, &RW, true);
+                        assert!(INSIDE.fetch_add(1, SeqCst) >= 0);
+                        INSIDE.fetch_sub(1, SeqCst);
+                    }
+                    rw_unlock(&HOST, &RW);
+                }
+            })
+        })
+        .collect();
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    assert_eq!(RW.load(SeqCst), 0);
+    // An unlock too many must not lock it.
+    rw_unlock(&HOST, &RW);
+    assert_eq!(write_lock(&HOST, &RW, false), 0);
+}
+
+/// `map` promises zeros, whoever zeroed them.
+#[test]
+fn arena_memory_is_zero_with_and_without_zeroing_ahead() {
+    const LEN: usize = 64 * 4096;
+    let layout = std::alloc::Layout::from_size_align(LEN, 4096).unwrap();
+    let a = unsafe {
+        let p = std::alloc::alloc(layout);
+        p.write_bytes(0xAA, LEN);
+        Arena::new(p as u64, LEN as u64)
+    };
+    let take = |pages: usize| {
+        let at = a.map(&HOST, 0, pages as u64 * 4096, false).unwrap();
+        let bytes = unsafe { std::slice::from_raw_parts_mut(at as *mut u8, pages * 4096) };
+        assert!(bytes.iter().all(|&b| b == 0));
+        bytes.fill(0xBB);
+        at
+    };
+    let first = take(3);
+    assert!(a.zero_ahead(&HOST, 4 * 4096));
+    take(2); // Zeroed ahead.
+    take(5); // Partly.
+    a.unmap(&HOST, first, 3 * 4096).unwrap();
+    assert_eq!(take(3), first); // Used before.
+    // The zeroed part starts below what has been handed out by now.
+    while a.zero_ahead(&HOST, 7 * 4096) {}
+    take(54);
+    assert_eq!(a.map(&HOST, 0, 4096, false), Err(compat::ENOMEM));
+}
+
+/// Threads that hand a token round a ring of eventfds, while others sleep on
+/// descriptors that never change. A lost wakeup shows as a long run.
+#[test]
+fn wakeups_reach_the_right_waiter() {
+    use compat::events::{self, EpollEvent, PollFd};
+    const ROUNDS: usize = 300;
+    let fds: [i32; 4] = std::array::from_fn(|_| events::eventfd(&HOST, 0, events::NONBLOCK));
+    let post = |fd| unsafe { events::write(&HOST, fd, 1u64.to_le_bytes().as_ptr(), 8) };
+    let started = std::time::Instant::now();
+    let threads: Vec<_> = (0..4)
+        .map(|n| {
+            std::thread::spawn(move || {
+                let (mine, next) = (fds[n], fds[(n + 1) % 4]);
+                let ep = events::epoll_create(&HOST);
+                events::epoll_ctl(&HOST, ep, 1, mine, events::IN, 0).unwrap();
+                for _ in 0..ROUNDS {
+                    if n % 2 == 0 {
+                        let mut out = EpollEvent { events: 0, data: 0 };
+                        assert_eq!(unsafe { events::epoll_wait(&HOST, ep, &mut out, 1, None) }, Ok(1));
+                    } else {
+                        let mut one = PollFd { fd: mine, events: 1, revents: 0 };
+                        assert_eq!(unsafe { events::poll(&HOST, &mut one, 1, None) }, 1);
+                    }
+                    let mut taken = [0u8; 8];
+                    unsafe { events::read(&HOST, mine, taken.as_mut_ptr(), 8) };
+                    post(next);
+                }
+                events::close(&HOST, ep);
+            })
+        })
+        .collect();
+    post(fds[0]);
+    threads.into_iter().for_each(|t| t.join().unwrap());
+    // A lost wakeup costs the 50 ms idle sleep; there are 1200 handovers.
+    assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+    fds.iter().for_each(|&fd| assert!(events::close(&HOST, fd)));
+}

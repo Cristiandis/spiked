@@ -50,6 +50,12 @@ unsafe extern "C" fn create_instance(info: *const InstanceInfo, allocator: *cons
     if address == 0 || info.is_null() {
         return EXTENSION_NOT_PRESENT;
     }
+    // Cache compiled shaders per stage, so that a new combination of known shaders
+    // does not compile them again. The driver reads it when it makes a device.
+    unsafe extern "C" {
+        fn setenv(name: *const c_char, value: *const c_char, replace: i32) -> i32;
+    }
+    unsafe { setenv(c"NVK_SWITCH_STAGE_CACHE".as_ptr(), c"1".as_ptr(), 1) };
     let mut info = unsafe { *info };
     let names: Vec<*const c_char> = (0..info.extension_count as usize)
         .map(|i| unsafe {
@@ -133,9 +139,20 @@ pub fn resolve(name: &str) -> u64 {
     if let Some(address) = hook(name.as_bytes()) {
         return address as u64;
     }
-    let mut terminated = Vec::from(name.as_bytes());
-    terminated.push(0);
-    let address = unsafe { vkGetInstanceProcAddr(core::ptr::null_mut(), terminated.as_ptr().cast()) };
+    let bytes = name.as_bytes();
+    let mut stack = [0u8; 128];
+    let mut heap = Vec::new();
+    let ptr = if bytes.len() < stack.len() {
+        stack[..bytes.len()].copy_from_slice(bytes);
+        stack[bytes.len()] = 0;
+        stack.as_ptr()
+    } else {
+        heap.reserve_exact(bytes.len() + 1);
+        heap.extend_from_slice(bytes);
+        heap.push(0);
+        heap.as_ptr()
+    };
+    let address = unsafe { vkGetInstanceProcAddr(core::ptr::null_mut(), ptr.cast()) };
     if address == 0 {
         crate::log::line(&nxrs::alloc::format!("vulkan: dlsym missed {name}"));
     }

@@ -16,7 +16,8 @@ unsafe extern "C" {
     fn vkGetDeviceProcAddr(device: Handle, name: *const c_char) -> usize;
 }
 
-const ALL_COMMANDS: u32 = 0x10000;
+/// `VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT`: matches `COLOR_ATTACHMENT` usage.
+const COLOR_ATTACHMENT_OUTPUT: u32 = 0x400;
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct SwapchainInfo {
@@ -169,6 +170,8 @@ device_functions! {
     wait_fences = c"vkWaitForFences": fn(Handle, u32, *const u64, u32, u64) -> i32;
     reset_fences = c"vkResetFences": fn(Handle, u32, *const u64) -> i32;
     create_semaphore = c"vkCreateSemaphore": fn(Handle, *const SmallInfo, *const c_void, *mut u64) -> i32;
+    graphics_pipelines = c"vkCreateGraphicsPipelines": fn(Handle, u64, u32, *const c_void, *const c_void, *mut u64) -> i32;
+    compute_pipelines = c"vkCreateComputePipelines": fn(Handle, u64, u32, *const c_void, *const c_void, *mut u64) -> i32;
     destroy_semaphore = c"vkDestroySemaphore": fn(Handle, u64, *const c_void);
 }
 
@@ -202,6 +205,9 @@ struct State {
 }
 
 static INSTANCE: AtomicUsize = AtomicUsize::new(0);
+static PRESENT_FN: AtomicUsize = AtomicUsize::new(0);
+static GRAPHICS_FN: AtomicUsize = AtomicUsize::new(0);
+static COMPUTE_FN: AtomicUsize = AtomicUsize::new(0);
 static LOCK: AtomicBool = AtomicBool::new(false);
 
 struct Shared(UnsafeCell<State>);
@@ -233,6 +239,8 @@ pub fn hook(name: &[u8]) -> Option<usize> {
         b"vkCreateSwapchainKHR" => create_swapchain as *const (),
         b"vkDestroySwapchainKHR" => destroy_swapchain as *const (),
         b"vkQueuePresentKHR" => present as *const (),
+        b"vkCreateGraphicsPipelines" => create_graphics_pipelines as *const (),
+        b"vkCreateComputePipelines" => create_compute_pipelines as *const (),
         _ => return None,
     };
     Some(address as usize)
@@ -272,6 +280,9 @@ unsafe extern "C" fn create_device(physical: Handle, info: *const DeviceInfo, al
             (Some(memory_type), Some(vk)) if info.queue_count > 0 => {
                 // The Switch GPU has one queue family.
                 let family = unsafe { (*info.queues).family };
+                PRESENT_FN.store(vk.present as usize, Release);
+                GRAPHICS_FN.store(vk.graphics_pipelines as usize, Release);
+                COMPUTE_FN.store(vk.compute_pipelines as usize, Release);
                 with_state(|state| state.device = Some(Device { handle: unsafe { *out }, family, memory_type, vk }));
             }
             _ => crate::log::line("vulkan overlay: device not usable"),
@@ -335,14 +346,32 @@ unsafe fn fill(device: &Device, chain: &mut Chain, info: &SwapchainInfo) -> bool
         if chain.renderer.is_none() {
             return false;
         }
-        for _ in &images {
-            let mut slot = Slot { command: null_mut(), fence: 0, ready: 0 };
-            let commands = CommandAllocateInfo { kind: 40, next: null(), pool: chain.pool, level: 0, count: 1 };
+        let image_count = images.len();
+        let mut stack_cmds = [null_mut(); 8];
+        let mut heap_cmds = Vec::new();
+        let cmds = if image_count <= stack_cmds.len() {
+            &mut stack_cmds[..image_count]
+        } else {
+            heap_cmds.resize(image_count, null_mut());
+            &mut heap_cmds[..]
+        };
+        let commands = CommandAllocateInfo {
+            kind: 40,
+            next: null(),
+            pool: chain.pool,
+            level: 0,
+            count: image_count as u32,
+        };
+        if (vk.allocate_commands)(d, &commands, cmds.as_mut_ptr()) != 0 {
+            return false;
+        }
+        chain.slots.reserve_exact(image_count);
+        for &command in cmds.iter() {
+            let mut slot = Slot { command, fence: 0, ready: 0 };
             // Fences start signalled so the first wait returns.
             let fence = SmallInfo { kind: 8, next: null(), flags: 1, family: 0 };
             let semaphore = SmallInfo { kind: 9, next: null(), flags: 0, family: 0 };
-            let ok = (vk.allocate_commands)(d, &commands, &mut slot.command) == 0
-                && (vk.create_fence)(d, &fence, null(), &mut slot.fence) == 0
+            let ok = (vk.create_fence)(d, &fence, null(), &mut slot.fence) == 0
                 && (vk.create_semaphore)(d, &semaphore, null(), &mut slot.ready) == 0;
             chain.slots.push(slot);
             if !ok {
@@ -354,7 +383,6 @@ unsafe fn fill(device: &Device, chain: &mut Chain, info: &SwapchainInfo) -> bool
 }
 
 unsafe extern "C" fn create_swapchain(device: Handle, info: *const SwapchainInfo, allocator: *const c_void, out: *mut u64) -> i32 {
-    let Some(vk) = (unsafe { Functions::load(device) }) else { return -3; };
     let original = unsafe { &*info };
     let mut wanted = *original;
     wanted.usage |= 0x10; // COLOR_ATTACHMENT
@@ -366,13 +394,23 @@ unsafe extern "C" fn create_swapchain(device: Handle, info: *const SwapchainInfo
     ));
     with_state(|state| {
         let ours = state.device.filter(|d| d.handle == device);
+        let create_fn: unsafe extern "C" fn(Handle, *const SwapchainInfo, *const c_void, *mut u64) -> i32 = match ours {
+            Some(d) => d.vk.create_swapchain,
+            None => {
+                let addr = unsafe { vkGetDeviceProcAddr(device, c"vkCreateSwapchainKHR".as_ptr()) };
+                if addr == 0 {
+                    return -3;
+                }
+                unsafe { core::mem::transmute(addr) }
+            }
+        };
         if let (Some(ours), Some(old)) = (ours, state.chain.take()) {
             unsafe { release(&ours, old) };
         }
-        let result = unsafe { (vk.create_swapchain)(device, &wanted, allocator, out) };
+        let result = unsafe { create_fn(device, &wanted, allocator, out) };
         if result != 0 {
             crate::log::line(&format!("vulkan overlay: swapchain with COLOR_ATTACHMENT failed: {result}"));
-            return unsafe { (vk.create_swapchain)(device, original, allocator, out) };
+            return unsafe { create_fn(device, original, allocator, out) };
         }
         if let Some(ours) = ours {
             state.chain = unsafe { build(&ours, *out, &wanted) };
@@ -386,29 +424,49 @@ unsafe extern "C" fn create_swapchain(device: Handle, info: *const SwapchainInfo
 }
 
 unsafe extern "C" fn destroy_swapchain(device: Handle, swapchain: u64, allocator: *const c_void) {
-    with_state(|state| {
-        if let Some(ours) = state.device.filter(|d| d.handle == device)
-            && let Some(chain) = state.chain.take_if(|chain| chain.swapchain == swapchain)
-        {
-            unsafe { release(&ours, chain) };
+    let destroy_fn = with_state(|state| {
+        let ours = state.device.filter(|d| d.handle == device);
+        if let Some(ours) = ours {
+            if let Some(chain) = state.chain.take_if(|chain| chain.swapchain == swapchain) {
+                unsafe { release(&ours, chain) };
+            }
         }
+        ours.map(|d| d.vk.destroy_swapchain)
     });
-    if let Some(vk) = unsafe { Functions::load(device) } {
-        unsafe { (vk.destroy_swapchain)(device, swapchain, allocator) };
+    if let Some(f) = destroy_fn {
+        unsafe { f(device, swapchain, allocator) };
+    } else {
+        let addr = unsafe { vkGetDeviceProcAddr(device, c"vkDestroySwapchainKHR".as_ptr()) };
+        if addr != 0 {
+            let f: unsafe extern "C" fn(Handle, u64, *const c_void) = unsafe { core::mem::transmute(addr) };
+            unsafe { f(device, swapchain, allocator) };
+        }
     }
 }
 
 unsafe extern "C" fn destroy_device(device: Handle, allocator: *const c_void) {
-    with_state(|state| {
+    let destroy_fn = with_state(|state| {
         if let Some(ours) = state.device.filter(|d| d.handle == device) {
+            PRESENT_FN.store(0, Release);
+            GRAPHICS_FN.store(0, Release);
+            COMPUTE_FN.store(0, Release);
             if let Some(chain) = state.chain.take() {
                 unsafe { release(&ours, chain) };
             }
             state.device = None;
+            Some(ours.vk.destroy_device)
+        } else {
+            None
         }
     });
-    if let Some(vk) = unsafe { Functions::load(device) } {
-        unsafe { (vk.destroy_device)(device, allocator) };
+    if let Some(f) = destroy_fn {
+        unsafe { f(device, allocator) };
+    } else {
+        let addr = unsafe { vkGetDeviceProcAddr(device, c"vkDestroyDevice".as_ptr()) };
+        if addr != 0 {
+            let f: unsafe extern "C" fn(Handle, *const c_void) = unsafe { core::mem::transmute(addr) };
+            unsafe { f(device, allocator) };
+        }
     }
 }
 
@@ -421,11 +479,20 @@ unsafe fn compose(device: &Device, chain: &mut Chain, queue: Handle, info: &Pres
 
     // If the app thread is writing, the previous frame stays.
     let slots = &chain.slots;
+    let mut waited_all = false;
     let newer = overlay::with_newer_frame(chain.uploaded, |mesh| {
         // Every earlier draw must have finished reading the buffers.
-        for slot in slots {
-            unsafe { (vk.wait_fences)(d, 1, &slot.fence, 1, u64::MAX) };
-        }
+        let mut fences = [0u64; 8];
+        waited_all = if slots.len() <= fences.len() {
+            for (dst, s) in fences.iter_mut().zip(slots.iter()) {
+                *dst = s.fence;
+            }
+            unsafe { (vk.wait_fences)(d, slots.len() as u32, fences.as_ptr(), 1, u64::MAX) == 0 }
+        } else {
+            slots
+                .iter()
+                .all(|s| unsafe { (vk.wait_fences)(d, 1, &s.fence, 1, u64::MAX) == 0 })
+        };
         unsafe { renderer.upload(mesh) };
     });
     if let Some(version) = newer {
@@ -436,7 +503,7 @@ unsafe fn compose(device: &Device, chain: &mut Chain, queue: Handle, info: &Pres
     }
 
     unsafe {
-        if (vk.wait_fences)(d, 1, &slot.fence, 1, u64::MAX) != 0 {
+        if !waited_all && (vk.wait_fences)(d, 1, &slot.fence, 1, u64::MAX) != 0 {
             return None;
         }
         let begin = BeginInfo { kind: 42, next: null(), flags: 1, inheritance: null() };
@@ -448,14 +515,21 @@ unsafe fn compose(device: &Device, chain: &mut Chain, queue: Handle, info: &Pres
             return None;
         }
 
-        let mut stages = Vec::new();
-        stages.resize(info.wait_count as usize, ALL_COMMANDS);
+        let wait_count = info.wait_count as usize;
+        let stack_stages = [COLOR_ATTACHMENT_OUTPUT; 8];
+        let mut heap_stages = Vec::new();
+        let wait_stages = if wait_count <= stack_stages.len() {
+            stack_stages.as_ptr()
+        } else {
+            heap_stages.resize(wait_count, COLOR_ATTACHMENT_OUTPUT);
+            heap_stages.as_ptr()
+        };
         let submit = SubmitInfo {
             kind: 4,
             next: null(),
             wait_count: info.wait_count,
             waits: info.waits,
-            wait_stages: stages.as_ptr(),
+            wait_stages,
             command_count: 1,
             commands: &slot.command,
             signal_count: 1,
@@ -471,9 +545,51 @@ unsafe fn compose(device: &Device, chain: &mut Chain, queue: Handle, info: &Pres
     Some(slot.ready)
 }
 
+type CreatePipelines =
+    unsafe extern "C" fn(Handle, u64, u32, *const c_void, *const c_void, *mut u64) -> i32;
+
+/// Calls the driver and notes how long it took: this is where shaders compile.
+unsafe fn create_pipelines(known: &AtomicUsize, name: &CStr, device: Handle, call: impl FnOnce(CreatePipelines) -> i32) -> i32 {
+    let address = match known.load(Acquire) {
+        0 => unsafe { vkGetDeviceProcAddr(device, name.as_ptr()) },
+        address => address,
+    };
+    if address == 0 {
+        return -3; // VK_ERROR_INITIALIZATION_FAILED
+    }
+    // SAFETY: the driver's function of that name.
+    let create = unsafe { core::mem::transmute::<usize, CreatePipelines>(address) };
+    crate::pacing::pipeline(|| call(create))
+}
+
+unsafe extern "C" fn create_graphics_pipelines(device: Handle, cache: u64, count: u32, infos: *const c_void, allocator: *const c_void, out: *mut u64) -> i32 {
+    unsafe {
+        create_pipelines(&GRAPHICS_FN, c"vkCreateGraphicsPipelines", device, |f| {
+            f(device, cache, count, infos, allocator, out)
+        })
+    }
+}
+
+unsafe extern "C" fn create_compute_pipelines(device: Handle, cache: u64, count: u32, infos: *const c_void, allocator: *const c_void, out: *mut u64) -> i32 {
+    unsafe {
+        create_pipelines(&COMPUTE_FN, c"vkCreateComputePipelines", device, |f| {
+            f(device, cache, count, infos, allocator, out)
+        })
+    }
+}
+
 unsafe extern "C" fn present(queue: Handle, info: *const PresentInfo) -> i32 {
     SWAPS.fetch_add(1, Relaxed);
+    crate::pacing::frame();
     let original = unsafe { &*info };
+    // Fast path during gameplay: skip spinlock and 144-byte `Functions` copy.
+    if !overlay::visible() || original.count != 1 {
+        let addr = PRESENT_FN.load(Acquire);
+        if addr != 0 {
+            let f: unsafe extern "C" fn(Handle, *const PresentInfo) -> i32 = unsafe { core::mem::transmute(addr) };
+            return unsafe { f(queue, info) };
+        }
+    }
     let (vk, ready) = with_state(|state| {
         let Some(device) = state.device else { return (None, None); };
         let mut ready = None;
@@ -486,10 +602,12 @@ unsafe extern "C" fn present(queue: Handle, info: *const PresentInfo) -> i32 {
         (Some(device.vk), ready)
     });
     let Some(vk) = vk else { return -3; };
-    let mut patched = *original;
-    if let Some(ready) = &ready {
+    if let Some(ready) = ready {
+        let mut patched = *original;
         patched.wait_count = 1;
-        patched.waits = ready;
+        patched.waits = &ready;
+        unsafe { (vk.present)(queue, &patched) }
+    } else {
+        unsafe { (vk.present)(queue, info) }
     }
-    unsafe { (vk.present)(queue, &patched) }
 }

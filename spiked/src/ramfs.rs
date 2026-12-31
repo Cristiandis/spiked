@@ -1,3 +1,5 @@
+use compat::cow::Contents;
+use compat::journal::{self, Change, Disk};
 use core::cell::UnsafeCell;
 use core::ffi::{c_char, c_void};
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -18,11 +20,36 @@ unsafe extern "C" {
     fn fread(p: *mut u8, size: usize, n: usize, f: *mut c_void) -> usize;
     fn fwrite(p: *const u8, size: usize, n: usize, f: *mut c_void) -> usize;
     fn fclose(f: *mut c_void) -> i32;
+    fn fseek(f: *mut c_void, off: i64, whence: i32) -> i32;
     fn remove(path: *const u8) -> i32;
     fn rename(from: *const u8, to: *const u8) -> i32;
 }
 
-type Data = Arc<UnsafeCell<Vec<u8>>>;
+struct Body {
+    contents: Contents,
+    /// Goes up with every change, and is never the same for two states of a path.
+    version: u64,
+}
+
+type Data = Arc<UnsafeCell<Body>>;
+
+struct File {
+    data: Option<Data>,
+    /// The version while there is no data.
+    gone: u64,
+    /// The version that is on the card.
+    saved: u64,
+    /// What is on the card, if there is a file and nothing went wrong. It shares
+    /// the memory of all that has not changed since.
+    card: Option<Contents>,
+}
+
+impl File {
+    fn version(&self) -> u64 {
+        // SAFETY: files are only touched under the lock.
+        self.data.as_ref().map_or(self.gone, |d| unsafe { (*d.get()).version })
+    }
+}
 
 struct Handle {
     data: Data,
@@ -31,7 +58,7 @@ struct Handle {
 }
 
 struct State {
-    files: BTreeMap<Vec<u8>, Option<Data>>,
+    files: BTreeMap<Vec<u8>, File>,
     streams: BTreeMap<usize, Data>,
 }
 
@@ -41,6 +68,9 @@ static SAVING: compat::sync::Mutex = compat::sync::Mutex::new();
 /// Set when the RAM copy differs from the card.
 static DIRTY: AtomicBool = AtomicBool::new(false);
 
+/// A save is writing to the card right now.
+pub static ACTIVE: AtomicBool = AtomicBool::new(false);
+
 /// When the RAM copy last changed, on the monotonic clock.
 static CHANGED_NS: AtomicU64 = AtomicU64::new(0);
 
@@ -49,9 +79,12 @@ const QUIET_NS: u64 = 5_000_000_000;
 /// ...but never leaves a change unsaved for much longer than this.
 const MAX_WAIT_NS: u64 = 120_000_000_000;
 
-fn changed() {
+/// Returns the version of the new state.
+fn changed() -> u64 {
+    static VERSION: AtomicU64 = AtomicU64::new(0);
     CHANGED_NS.store(compat::Host::monotonic_ns(&crate::HOST), Ordering::Relaxed);
     DIRTY.store(true, Ordering::Release);
+    VERSION.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 /// The database and its companions, as path endings after the database's name.
@@ -87,17 +120,20 @@ fn load(path: &[u8]) -> Option<Data> {
         if f.is_null() {
             return None;
         }
-        let mut data = Vec::new();
-        let mut chunk = nxrs::alloc::vec![0u8; 0x40000];
+        setvbuf(f, core::ptr::null_mut(), 2, 0);
+        // To the end, whatever size the file system reports: an empty result here
+        // would later be saved over the real database.
+        let mut contents = Contents::new();
+        let mut buffer = nxrs::alloc::vec![0u8; 0x40000];
         loop {
-            let n = fread(chunk.as_mut_ptr(), 1, chunk.len(), f);
+            let n = fread(buffer.as_mut_ptr(), 1, buffer.len(), f);
             if n == 0 {
                 break;
             }
-            data.extend_from_slice(&chunk[..n]);
+            contents.write_at(contents.len(), &buffer[..n]);
         }
         fclose(f);
-        Some(Arc::new(UnsafeCell::new(data)))
+        Some(Arc::new(UnsafeCell::new(Body { contents, version: 0 })))
     }
 }
 
@@ -106,62 +142,33 @@ fn base(path: &[u8]) -> &[u8] {
     path.strip_suffix(b"-wal").or_else(|| path.strip_suffix(b"-journal")).unwrap_or(path)
 }
 
-/// Finishes a save that was cut off while it was replacing the files.
-///
-/// The `.commit` file exists only once every `.tmp` is complete. It lists the
-/// files the save deletes, and ends with `end` so a partial one is ignored.
-fn recover(base: &[u8]) {
-    let marker = terminated(base, b".commit");
-    // SAFETY: NUL-terminated strings and a buffer of the stated size.
-    unsafe {
-        let f = fopen(marker.as_ptr(), b"rb\0".as_ptr());
-        if f.is_null() {
-            return;
+fn entry<'a>(state: &'a mut State, path: &[u8]) -> &'a mut File {
+    if !state.files.contains_key(path) {
+        // Before the first file of a database is read. No save can be touching it
+        // yet, because saves only write files that are already in the map.
+        let base = base(path);
+        if !state.files.keys().any(|known| self::base(known) == base) {
+            journal::recover(&Card { pause_ns: 0 }, base, &PARTS);
         }
-        let mut list = nxrs::alloc::vec![0u8; 4096];
-        let n = fread(list.as_mut_ptr(), 1, list.len(), f);
-        fclose(f);
-        list.truncate(n);
-        if list.ends_with(b"end\n") {
-            for part in PARTS {
-                let path = [base, part].concat();
-                if list.split(|&b| b == b'\n').any(|line| line == &path[..]) {
-                    remove(terminated(&path, b"").as_ptr());
-                    continue;
-                }
-                let tmp = terminated(&path, b".tmp");
-                let t = fopen(tmp.as_ptr(), b"rb\0".as_ptr());
-                if !t.is_null() {
-                    fclose(t);
-                    remove(terminated(&path, b"").as_ptr());
-                    rename(tmp.as_ptr(), terminated(&path, b"").as_ptr());
-                }
-            }
-        }
-        remove(marker.as_ptr());
+        let data = load(path);
+        // SAFETY: nobody else has it yet.
+        let card = data.as_ref().map(|d| unsafe { (*d.get()).contents.clone() });
+        state.files.insert(Vec::from(path), File { data, gone: 0, saved: 0, card });
     }
-}
-
-fn entry<'a>(state: &'a mut State, path: &[u8]) -> &'a mut Option<Data> {
-    // Before the first file of a database is read. No save can be touching it
-    // yet, because saves only write files that are already in the map.
-    let base = base(path);
-    if !state.files.keys().any(|known| self::base(known) == base) {
-        recover(base);
-    }
-    state.files.entry(Vec::from(path)).or_insert_with(|| load(path))
+    state.files.get_mut(path).unwrap()
 }
 
 pub fn size(path: &[u8]) -> Option<i64> {
     // SAFETY: only read under the lock.
-    with(|s| entry(s, path).as_ref().map(|d| unsafe { (&*d.get()).len() as i64 }))
+    with(|s| entry(s, path).data.as_ref().map(|d| unsafe { (*d.get()).contents.len() as i64 }))
 }
 
 pub fn unlink(path: &[u8]) -> bool {
     with(|s| {
-        let removed = entry(s, path).take().is_some();
+        let file = entry(s, path);
+        let removed = file.data.take().is_some();
         if removed {
-            changed();
+            file.gone = changed();
         }
         removed
     })
@@ -169,16 +176,15 @@ pub fn unlink(path: &[u8]) -> bool {
 
 pub fn open(path: &[u8], create: bool, truncate: bool) -> *mut c_void {
     with(|s| {
-        let slot = entry(s, path);
+        let slot = &mut entry(s, path).data;
         if slot.is_none() && create {
-            *slot = Some(Arc::new(UnsafeCell::new(Vec::new())));
-            changed();
+            let body = Body { contents: Contents::new(), version: changed() };
+            *slot = Some(Arc::new(UnsafeCell::new(body)));
         }
         let Some(data) = slot.clone() else { return core::ptr::null_mut() };
         if truncate {
             // SAFETY: the lock is held.
-            unsafe { (&mut *data.get()).clear() };
-            changed();
+            unsafe { *data.get() = Body { contents: Contents::new(), version: changed() } };
         }
         let cookie = Box::into_raw(Box::new(Handle { data: data.clone(), at: 0, stream: 0 }));
         let io = Functions { read, write, seek, close };
@@ -201,9 +207,48 @@ pub fn truncate(stream: *mut c_void, len: i64) -> Option<bool> {
     with(|s| {
         let data = s.streams.get(&(stream as usize))?;
         // SAFETY: the lock is held.
-        unsafe { (&mut *data.get()).resize(len.max(0) as usize, 0) };
-        changed();
+        let body = unsafe { &mut *data.get() };
+        body.contents.resize(len.max(0) as usize);
+        body.version = changed();
         Some(len >= 0)
+    })
+}
+
+pub fn stream_size(stream: *mut c_void) -> Option<i64> {
+    with(|s| {
+        let data = s.streams.get(&(stream as usize))?;
+        // SAFETY: the lock is held.
+        Some(unsafe { (*data.get()).contents.len() as i64 })
+    })
+}
+
+/// Positional read directly from RAM, bypassing stdio seek/tell round trips.
+pub unsafe fn pread(stream: *mut c_void, out: *mut u8, len: usize, at: i64) -> Option<isize> {
+    with(|s| {
+        let data = s.streams.get(&(stream as usize))?;
+        // SAFETY: the lock is held and `out` holds `len` bytes.
+        unsafe {
+            let out = core::slice::from_raw_parts_mut(out, len);
+            Some((*data.get()).contents.read_at(at as usize, out) as isize)
+        }
+    })
+}
+
+/// Positional write directly to RAM, bypassing stdio seek/tell round trips.
+pub unsafe fn pwrite(stream: *mut c_void, from: *const u8, len: usize, at: i64) -> Option<isize> {
+    with(|s| {
+        let data = s.streams.get(&(stream as usize))?;
+        // SAFETY: the lock is held and `from` holds `len` bytes.
+        unsafe {
+            // An empty write does not extend the file.
+            if len == 0 {
+                return Some(0);
+            }
+            let body = &mut *data.get();
+            body.contents.write_at(at as usize, core::slice::from_raw_parts(from, len));
+            body.version = changed();
+            Some(len as isize)
+        }
     })
 }
 
@@ -212,11 +257,10 @@ unsafe extern "C" fn read(cookie: *mut c_void, out: *mut u8, len: usize) -> isiz
         // SAFETY: a live handle, the lock is held, and `out` holds `len` bytes.
         unsafe {
             let h = &mut *cookie.cast::<Handle>();
-            let data = &*h.data.get();
-            let n = data.len().saturating_sub(h.at).min(len);
-            if n != 0 {
-                core::ptr::copy_nonoverlapping(data.as_ptr().add(h.at), out, n);
+            if len == 0 {
+                return 0;
             }
+            let n = (*h.data.get()).contents.read_at(h.at, core::slice::from_raw_parts_mut(out, len));
             h.at += n;
             n as isize
         }
@@ -228,14 +272,13 @@ unsafe extern "C" fn write(cookie: *mut c_void, from: *const u8, len: usize) -> 
         // SAFETY: a live handle, the lock is held, and `from` holds `len` bytes.
         unsafe {
             let h = &mut *cookie.cast::<Handle>();
-            let data = &mut *h.data.get();
-            let end = h.at + len;
-            if data.len() < end {
-                data.resize(end, 0);
+            if len == 0 {
+                return 0;
             }
-            data[h.at..end].copy_from_slice(core::slice::from_raw_parts(from, len));
-            h.at = end;
-            changed();
+            let body = &mut *h.data.get();
+            body.contents.write_at(h.at, core::slice::from_raw_parts(from, len));
+            body.version = changed();
+            h.at += len;
             len as isize
         }
     })
@@ -249,7 +292,7 @@ unsafe extern "C" fn seek(cookie: *mut c_void, off: *mut i64, whence: i32) -> i3
             let base = match whence {
                 0 => 0,
                 1 => h.at as i64,
-                2 => (&*h.data.get()).len() as i64,
+                2 => (*h.data.get()).contents.len() as i64,
                 _ => return -1,
             };
             let to = base + *off;
@@ -272,83 +315,123 @@ unsafe extern "C" fn close(cookie: *mut c_void) -> i32 {
     })
 }
 
-/// A file's path and contents, or `None` if it was deleted.
-type Snapshot = Vec<(Vec<u8>, Option<Vec<u8>>)>;
+/// `pause_ns` is slept after every `WRITE` bytes, so that the engine's own file
+/// requests get in between.
+struct Card {
+    pause_ns: u64,
+}
 
-/// `pause_ns` is slept after each chunk, so that the engine's own file requests
-/// get in between.
-fn write_all(path: &[u8], data: &[u8], pause_ns: u64) -> bool {
-    // SAFETY: a NUL-terminated path and a buffer of the stated size.
-    unsafe {
-        let f = fopen(path.as_ptr(), b"wb\0".as_ptr());
-        if f.is_null() {
-            return false;
-        }
-        let mut n = 0;
-        for chunk in data.chunks(0x20000) {
-            let wrote = fwrite(chunk.as_ptr(), 1, chunk.len(), f);
-            n += wrote;
-            if wrote != chunk.len() {
-                break;
+const WRITE: usize = 0x20000;
+
+impl Card {
+    /// Writes each part, after a seek if it has a position, and closes the file.
+    fn put<'a>(
+        &self,
+        path: &[u8],
+        mode: &core::ffi::CStr,
+        parts: &mut dyn Iterator<Item = (Option<u64>, &'a [u8])>,
+    ) -> bool {
+        // SAFETY: NUL-terminated strings and buffers of the stated size.
+        unsafe {
+            let f = fopen(terminated(path, b"").as_ptr(), mode.as_ptr().cast());
+            if f.is_null() {
+                return false;
             }
-            if pause_ns != 0 {
-                nxrs_sys::svcSleepThread(pause_ns as i64);
+            setvbuf(f, core::ptr::null_mut(), 0, WRITE);
+            let (mut complete, mut since_pause, mut position) = (true, 0, 0);
+            for (at, data) in parts {
+                // A seek writes the buffer out, so not for parts that adjoin.
+                let to = at.unwrap_or(position);
+                if (to != position && fseek(f, to as i64, 0) != 0)
+                    || fwrite(data.as_ptr(), 1, data.len(), f) != data.len()
+                {
+                    complete = false;
+                    break;
+                }
+                position = to + data.len() as u64;
+                since_pause += data.len();
+                if self.pause_ns != 0 && since_pause >= WRITE {
+                    since_pause = 0;
+                    nxrs_sys::svcSleepThread(self.pause_ns as i64);
+                }
             }
+            fclose(f) == 0 && complete
         }
-        fclose(f) == 0 && n == data.len()
     }
 }
 
-fn store(files: &Snapshot, pause_ns: u64) -> bool {
-    let mut bases: Vec<&[u8]> = files.iter().map(|(path, _)| base(path)).collect();
-    bases.sort();
-    bases.dedup();
-    for base in bases {
-        let marker = terminated(base, b".commit");
-        let mut list = Vec::new();
+impl Disk for Card {
+    fn exists(&self, path: &[u8]) -> bool {
         // SAFETY: NUL-terminated strings.
         unsafe {
-            remove(marker.as_ptr());
-            for part in PARTS {
-                remove(terminated(&[base, part].concat(), b".tmp").as_ptr());
-            }
+            let f = fopen(terminated(path, b"").as_ptr(), b"rb\0".as_ptr());
+            !f.is_null() && fclose(f) == 0
         }
-        let group = || files.iter().filter(move |(path, _)| self::base(path) == base);
-        for (path, data) in group() {
-            match data {
-                Some(data) => {
-                    if !write_all(&terminated(path, b".tmp"), data, pause_ns) {
-                        return false;
-                    }
-                }
-                None => {
-                    list.extend_from_slice(path);
-                    list.push(b'\n');
-                }
-            }
-        }
-        list.extend_from_slice(b"end\n");
-        if !write_all(&marker, &list, 0) {
-            return false;
-        }
-        // From here on, `recover` can finish the job.
-        let mut done = true;
-        for (path, data) in group() {
-            // SAFETY: NUL-terminated strings.
-            unsafe {
-                remove(terminated(path, b"").as_ptr());
-                if data.is_some() {
-                    done &= rename(terminated(path, b".tmp").as_ptr(), terminated(path, b"").as_ptr()) == 0;
-                }
-            }
-        }
-        if !done {
-            return false;
-        }
-        // SAFETY: a NUL-terminated string.
-        unsafe { remove(marker.as_ptr()) };
     }
-    true
+
+    fn read(&self, path: &[u8]) -> Option<Vec<u8>> {
+        // SAFETY: NUL-terminated strings and a buffer of the stated size.
+        unsafe {
+            let f = fopen(terminated(path, b"").as_ptr(), b"rb\0".as_ptr());
+            if f.is_null() {
+                return None;
+            }
+            let mut data = Vec::new();
+            let mut buffer = nxrs::alloc::vec![0u8; 0x10000];
+            loop {
+                let n = fread(buffer.as_mut_ptr(), 1, buffer.len(), f);
+                if n == 0 {
+                    break;
+                }
+                data.extend_from_slice(&buffer[..n]);
+            }
+            fclose(f);
+            Some(data)
+        }
+    }
+
+    fn write(&self, path: &[u8], pieces: &mut dyn Iterator<Item = &[u8]>) -> bool {
+        self.put(path, c"wb", &mut pieces.map(|data| (None, data)))
+    }
+
+    fn write_at(&self, path: &[u8], parts: &mut dyn Iterator<Item = (u64, &[u8])>) -> bool {
+        self.put(path, c"r+b", &mut parts.map(|(at, data)| (Some(at), data)))
+    }
+
+    fn remove(&self, path: &[u8]) {
+        // SAFETY: a NUL-terminated string.
+        unsafe { remove(terminated(path, b"").as_ptr()) };
+    }
+
+    fn rename(&self, from: &[u8], to: &[u8]) -> bool {
+        // SAFETY: NUL-terminated strings.
+        unsafe { rename(terminated(from, b"").as_ptr(), terminated(to, b"").as_ptr()) == 0 }
+    }
+}
+
+struct Snapshot {
+    path: Vec<u8>,
+    version: u64,
+    /// `None` if the file was deleted.
+    new: Option<Contents>,
+    old: Option<Contents>,
+}
+
+/// Returns how many bytes it wrote.
+fn store(files: &[Snapshot], pause_ns: u64) -> Option<usize> {
+    let mut bases: Vec<&[u8]> = files.iter().map(|file| base(&file.path)).collect();
+    bases.sort();
+    bases.dedup();
+    let mut written = 0;
+    for base in bases {
+        let changes: Vec<Change> = files
+            .iter()
+            .filter(|file| self::base(&file.path) == base)
+            .map(|file| Change { path: &file.path, new: file.new.as_ref(), old: file.old.as_ref() })
+            .collect();
+        written += journal::save(&Card { pause_ns }, base, &PARTS, &changes)?;
+    }
+    Some(written)
 }
 
 /// Writes the RAM copy to the card, if it changed since the last save.
@@ -358,26 +441,50 @@ pub fn save() {
 
 fn save_paced(pause_ns: u64) {
     SAVING.lock(&crate::HOST, 0);
-    // Copy under the lock, so the card gets one moment in time and the engine
-    // is not held up by the SD card.
-    let files: Option<Snapshot> = with(|s| {
-        DIRTY.swap(false, Ordering::AcqRel).then(|| {
-            s.files
-                .iter()
+    // Copied under the lock, so the card gets one moment in time. The copy shares
+    // its memory with the files, so this takes microseconds.
+    let files: Vec<Snapshot> = with(|s| {
+        if !DIRTY.swap(false, Ordering::AcqRel) {
+            return Vec::new();
+        }
+        s.files
+            .iter()
+            .filter(|(_, file)| file.version() != file.saved)
+            .map(|(path, file)| {
                 // SAFETY: the lock is held.
-                .map(|(path, data)| (path.clone(), data.as_ref().map(|d| unsafe { (&*d.get()).clone() })))
-                .collect()
-        })
+                let new = file.data.as_ref().map(|d| unsafe { (*d.get()).contents.clone() });
+                Snapshot { path: path.clone(), version: file.version(), new, old: file.card.clone() }
+            })
+            .collect()
     });
-    if let Some(files) = files {
-        let size: usize = files.iter().filter_map(|(_, data)| data.as_ref()).map(Vec::len).sum();
-        if store(&files, pause_ns) {
-            crate::log::line(&nxrs::alloc::format!("database saved, {} KiB", size >> 10));
+    if !files.is_empty() {
+        ACTIVE.store(true, Ordering::Relaxed);
+        let start = compat::Host::monotonic_ns(&crate::HOST);
+        let size: usize = files.iter().filter_map(|file| file.new.as_ref()).map(Contents::len).sum();
+        let written = store(&files, pause_ns);
+        with(|s| {
+            for file in files {
+                let known = entry(s, &file.path);
+                if written.is_some() {
+                    known.saved = file.version;
+                    known.card = file.new;
+                } else {
+                    // Whatever is there now, the next save replaces all of it.
+                    known.card = None;
+                }
+            }
+        });
+        if let Some(written) = written {
+            let ms = (compat::Host::monotonic_ns(&crate::HOST) - start) / 1_000_000;
+            crate::log::line(&nxrs::alloc::format!(
+                "database saved, wrote {} of {} KiB in {ms} ms", written >> 10, size >> 10
+            ));
         } else {
             // Counts as a new change, so the retry waits instead of looping.
             changed();
             crate::log::line("database save FAILED");
         }
+        ACTIVE.store(false, Ordering::Relaxed);
     }
     SAVING.unlock(&crate::HOST, 0);
 }

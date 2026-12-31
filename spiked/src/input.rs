@@ -231,9 +231,21 @@ fn stick(x: i32, y: i32) -> [f32; 2] {
 }
 
 fn sqrt(value: f32) -> f32 {
-    let mut root = value.max(1.0);
-    for _ in 0..8 {
-        root = 0.5 * (root + value / root);
+    #[cfg(target_arch = "aarch64")]
+    {
+        let out: f32;
+        // SAFETY: single scalar floating-point square root instruction.
+        unsafe {
+            core::arch::asm!("fsqrt {0:s}, {1:s}", out(vreg) out, in(vreg) value, options(pure, nomem, nostack));
+        }
+        out
     }
-    root
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        let mut root = value.max(1.0);
+        for _ in 0..8 {
+            root = 0.5 * (root + value / root);
+        }
+        root
+    }
 }

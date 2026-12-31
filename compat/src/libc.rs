@@ -88,7 +88,7 @@ exports! {
         0
     }
     __android_log_write(_prio: i32, tag: *const c_char, text: *const c_char) -> i32 {
-        unsafe { log_c(b"", tag); log_c(b"  ", text) };
+        unsafe { log_tagged(tag, text) };
         0
     }
 
@@ -211,6 +211,21 @@ unsafe fn log_c(prefix: &[u8], text: *const c_char) {
     rt().host.log(&alloc::string::String::from_utf8_lossy(&line));
 }
 
+/// One line for both, so that a message costs one write.
+///
+/// # Safety
+/// Both must be null or NUL terminated.
+unsafe fn log_tagged(tag: *const c_char, text: *const c_char) {
+    let mut prefix = Vec::new();
+    if !tag.is_null() {
+        // SAFETY: per the contract.
+        prefix.extend_from_slice(unsafe { CStr::from_ptr(tag) }.to_bytes());
+        prefix.extend_from_slice(b": ");
+    }
+    // SAFETY: per the contract.
+    unsafe { log_c(&prefix, text) };
+}
+
 /// # Safety
 /// The arguments of a `printf`-style call: `ap` points to a matching `va_list`.
 unsafe fn log_formatted(tag: *const c_char, fmt: *const c_char, ap: *mut u8) {
@@ -224,8 +239,7 @@ unsafe fn log_formatted(tag: *const c_char, fmt: *const c_char, ap: *mut u8) {
     // SAFETY: per the contract; vsnprintf always terminates within `out`.
     unsafe {
         vsnprintf(out.as_mut_ptr(), out.len(), fmt, ap);
-        log_c(b"", tag);
-        log_c(b"  ", out.as_ptr().cast());
+        log_tagged(tag, out.as_ptr().cast());
     }
 }
 

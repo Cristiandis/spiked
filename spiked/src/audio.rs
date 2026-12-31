@@ -71,11 +71,14 @@ pub fn start_worker() -> Result<(), &'static str> {
 }
 
 fn render(out: &mut [i16; FRAMES * 2]) {
-    out.fill(0);
     let pointer = STREAM.load(Ordering::Acquire) as *mut Stream;
-    let Some(stream) = (unsafe { pointer.as_ref() }) else { return; };
+    let Some(stream) = (unsafe { pointer.as_ref() }) else {
+        out.fill(0);
+        return;
+    };
     let callback = stream.callback.load(Ordering::Acquire);
     if callback == 0 || stream.closed.load(Ordering::Acquire) || !stream.started.load(Ordering::Acquire) {
+        out.fill(0);
         return;
     }
     let cb: DataCallback = unsafe { core::mem::transmute(callback) };
@@ -86,15 +89,28 @@ fn render(out: &mut [i16; FRAMES * 2]) {
         stream.started.store(false, Ordering::Release);
     }
     let channels = stream.channels as usize;
-    let integers = source.as_ptr().cast::<i16>();
-    for (frame, pair) in out.chunks_exact_mut(2).enumerate() {
-        for (channel, sample) in pair.iter_mut().enumerate() {
-            let index = frame * channels + channel.min(channels - 1);
-            *sample = if stream.format == AAUDIO_FORMAT_PCM_I16 {
-                unsafe { integers.add(index).read() }
-            } else {
-                (source[index].clamp(-1.0, 1.0) * i16::MAX as f32) as i16
-            };
+    if stream.format == AAUDIO_FORMAT_PCM_I16 {
+        let integers = source.as_ptr().cast::<i16>();
+        if channels == 2 {
+            // SAFETY: `source` holds `FRAMES * 2` f32s, which is larger than `FRAMES * 2` i16s.
+            unsafe { core::ptr::copy_nonoverlapping(integers, out.as_mut_ptr(), FRAMES * 2) };
+        } else {
+            for (frame, pair) in out.chunks_exact_mut(2).enumerate() {
+                // SAFETY: `frame < FRAMES` and `channels == 1`.
+                let sample = unsafe { integers.add(frame).read() };
+                pair[0] = sample;
+                pair[1] = sample;
+            }
+        }
+    } else if channels == 2 {
+        for (dst, &src) in out.iter_mut().zip(source.iter()) {
+            *dst = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+        }
+    } else {
+        for (pair, &src) in out.chunks_exact_mut(2).zip(source.iter().take(FRAMES)) {
+            let sample = (src.clamp(-1.0, 1.0) * i16::MAX as f32) as i16;
+            pair[0] = sample;
+            pair[1] = sample;
         }
     }
 }

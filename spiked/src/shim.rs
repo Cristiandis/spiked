@@ -54,6 +54,9 @@ pub(crate) fn procfs_data(path: &[u8]) -> Option<&'static [u8]> {
         b"/proc/cpuinfo" => PROC_CPUINFO,
         b"/proc/self/status" => PROC_SELF_STATUS,
         b"/proc/self/stat" => PROC_SELF_STAT,
+        // Read often. The engine takes a missing file as 0 too, but finding out that
+        // it is missing means asking the SD card, and waiting if that is busy.
+        b"/proc/self/oom_score" => b"0\n",
         b"/proc/sys/vm/overcommit_memory" => b"0\n",
         b"/proc/sys/kernel/yama/ptrace_scope" => b"1\n",
         _ => return None,
@@ -229,11 +232,12 @@ fn set_bionic_errno(value: i32) {
 /// Runs a newlib function and copies the error it reports into Bionic's errno.
 /// ERANGE and EINVAL, the only ones these set, share their numbers.
 fn with_errno<R>(f: impl FnOnce() -> R) -> R {
+    let errno = unsafe { c::errno() };
     // SAFETY: newlib's per-thread errno.
-    unsafe { *c::errno() = 0 };
+    unsafe { *errno = 0 };
     let r = f();
     // SAFETY: as above.
-    let e = unsafe { *c::errno() };
+    let e = unsafe { *errno };
     if e != 0 {
         set_bionic_errno(e);
     }
@@ -280,16 +284,32 @@ unsafe extern "C" fn fopen(path: *const c_char, mode: *const c_char) -> *mut c_v
         return file;
     }
     let path = &compat::path::normalize(path)[..];
-    let mut full = Vec::from(if path.first() == Some(&b'/') { &b"sdmc:"[..] } else { b"" });
-    full.extend_from_slice(path);
-    full.push(0);
+    let prefix: &[u8] = if path.first() == Some(&b'/') { b"sdmc:" } else { b"" };
+    let mut stack_full = [0u8; 0x308];
+    let mut heap_full = Vec::new();
+    let full_ptr = if prefix.len() + path.len() < stack_full.len() {
+        stack_full[..prefix.len()].copy_from_slice(prefix);
+        stack_full[prefix.len()..prefix.len() + path.len()].copy_from_slice(path);
+        stack_full[prefix.len() + path.len()] = 0;
+        stack_full.as_ptr()
+    } else {
+        heap_full.reserve_exact(prefix.len() + path.len() + 1);
+        heap_full.extend_from_slice(prefix);
+        heap_full.extend_from_slice(path);
+        heap_full.push(0);
+        heap_full.as_ptr()
+    };
     // SAFETY: both strings are NUL terminated.
-    let file = unsafe { c::fopen(full.as_ptr(), mode) };
+    let file = crate::slow::path("open", path, || unsafe { c::fopen(full_ptr, mode) });
+    crate::slow::opened(file, path);
     if file.is_null() {
         set_bionic_errno(2); // ENOENT
         crate::trace::file("fopen", path, format_args!("failed"));
     } else {
-        if unsafe { *mode } as u8 == b'w' {
+        let mode_bytes = unsafe { CStr::from_ptr(mode) }.to_bytes();
+        // Not append modes: a log's last lines would sit in the buffer in a crash.
+        let read_only = mode_bytes.first() == Some(&b'r') && !mode_bytes.contains(&b'+');
+        if mode_bytes.first() == Some(&b'w') || read_only {
             unsafe extern "C" {
                 fn setvbuf(f: *mut c_void, buf: *mut u8, mode: i32, size: usize) -> i32;
             }

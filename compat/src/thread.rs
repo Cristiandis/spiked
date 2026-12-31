@@ -11,6 +11,8 @@ pub struct Block {
     pub slots: [u64; 16],
     pub errno: i32,
     pub id: u32,
+    /// Runs above the ordinary priority: see `yield_now`.
+    raised: bool,
     values: [u64; KEYS],
 }
 
@@ -42,6 +44,7 @@ pub fn attach(host: &dyn Host) -> *mut Block {
         slots: [0; 16],
         errno: 0,
         id,
+        raised: false,
         values: [0; KEYS],
     }));
     // SAFETY: freshly allocated.
@@ -109,6 +112,21 @@ pub fn current(host: &dyn Host) -> *mut Block {
 pub fn id(host: &dyn Host) -> u32 {
     // SAFETY: every thread running Android code has been attached.
     unsafe { (*current(host)).id }
+}
+
+/// Notes whether the calling thread runs above the ordinary priority.
+pub fn set_raised(host: &dyn Host, raised: bool) {
+    // SAFETY: own block.
+    unsafe { (*current(host)).raised = raised };
+}
+
+/// Lets other threads run. Horizon only yields to threads of the same priority,
+/// so a raised thread has to sleep, or it would spin on a lock whose holder it
+/// keeps off the core.
+pub fn yield_now(host: &dyn Host) {
+    // SAFETY: own block.
+    let raised = unsafe { (*current(host)).raised };
+    host.sleep_ns(if raised { 20_000 } else { 0 });
 }
 
 pub fn key_create(destructor: *mut ()) -> Result<u32, i32> {

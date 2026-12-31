@@ -102,7 +102,7 @@ pub unsafe fn dispatch(host: &dyn Host, arena: &Arena, nr: u64, a: [u64; 6]) -> 
             }
         }
         124 => {
-            host.sleep_ns(0);
+            thread::yield_now(host);
             Ok(0)
         }
         134 | 135 => Ok(0), // rt_sigaction, rt_sigprocmask: no signals

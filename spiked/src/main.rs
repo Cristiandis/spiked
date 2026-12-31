@@ -35,6 +35,8 @@ mod shim;
 mod trace;
 mod update;
 mod vk;
+mod pacing;
+mod slow;
 mod vk_overlay;
 mod zip;
 
@@ -112,7 +114,7 @@ static APPBRIDGE_WINDOW_REQUESTED: AtomicU32 = AtomicU32::new(0);
 static APPBRIDGE_WINDOW_READY: AtomicU32 = AtomicU32::new(0);
 static APP_PARAMS: AtomicUsize = AtomicUsize::new(0);
 
-fn build_init_params() -> jni::JObject {
+fn build_init_params(loaded_settings: Option<&core::ffi::CStr>) -> jni::JObject {
     let params = jni::new_instance("com/roblox/engine/jni/autovalue/InitParams");
     let platform = jni::new_instance("com/roblox/engine/jni/model/PlatformParams");
     let device = jni::new_instance("com/roblox/engine/jni/model/DeviceParams");
@@ -128,6 +130,7 @@ fn build_init_params() -> jni::JObject {
     let view = jni::new_instance("android/view/View");
     let holder = jni::new_instance("android/view/SurfaceHolder");
 
+    let assets_dir = asset_path();
     let text = |obj, field, value: &'static core::ffi::CStr| {
         jni::set_object_field(obj, field, jni::new_utf8(value));
     };
@@ -148,7 +151,7 @@ fn build_init_params() -> jni::JObject {
         ("platform", c"Android"),
         ("deviceName", c"Nintendo Switch"),
         ("locale", c"en_us"),
-        ("assetFolderPath", asset_path()),
+        ("assetFolderPath", assets_dir),
     ] { text(platform, field, value); }
     jni::set_object_field(platform, "surface", surface);
     for (field, value) in [("width", 1280), ("height", 720), ("screenWidth", 1280),
@@ -193,7 +196,7 @@ fn build_init_params() -> jni::JObject {
         ("buildVariant", c"switch-homebrew"),
         ("fastFlagsJson", c"{}"), ("fastFlags", c"{}"),
         ("appParamsJson", c"{}"), ("appParams", c"{}"),
-        ("launchParams", c"{}"), ("assetPath", asset_path()),
+        ("launchParams", c"{}"), ("assetPath", assets_dir),
         ("packageName", c"com.roblox.client"), ("platformName", c"Android"),
         ("appVersion", jni::app_version()), ("deviceName", c"Nintendo Switch"),
         ("locale", c"en_us"),
@@ -209,8 +212,7 @@ fn build_init_params() -> jni::JObject {
     for field in ["isTablet", "isPotato", "isVrDevice", "headless", "isHeadless",
         "isFirstInstall", "isLowMemoryDevice"] { jni::set_boolean_field_value(params, field, 0); }
     // Pass the real client settings into InitParams instead of an empty stub.
-    let loaded = settings::get();
-    let settings_cstr = loaded.as_deref().unwrap_or(c"{\"applicationSettings\":{}}");
+    let settings_cstr = loaded_settings.unwrap_or(c"{\"applicationSettings\":{}}");
     jni::set_object_field(params, "clientSettingsJson", jni::new_utf8(settings_cstr));
     jni::set_object_field(params, "clientSettings", jni::new_utf8(settings_cstr));
     params
@@ -252,11 +254,10 @@ fn build_start_params(init: jni::JObject) -> jni::JObject {
     params
 }
 
-fn read_sd_file(name: &[u8], limit: usize) -> Option<Vec<u8>> {
+fn read_sd_file_with(sd: &mut FileSystem, name: &[u8], limit: usize) -> Option<Vec<u8>> {
     let mut path = [0u8; 0x301];
     path[..name.len()].copy_from_slice(name);
     let path = core::ffi::CStr::from_bytes_until_nul(&path).ok()?;
-    let mut sd = FileSystem::open_sd_card().ok()?;
     let mut file = sd.open_file(path, OpenMode::READ).ok()?;
     let size = file.size().ok()? as usize;
     if size == 0 || size > limit { return None; }
@@ -269,6 +270,11 @@ fn read_sd_file(name: &[u8], limit: usize) -> Option<Vec<u8>> {
         done += n;
     }
     Some(bytes)
+}
+
+fn read_sd_file(name: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut sd = FileSystem::open_sd_card().ok()?;
+    read_sd_file_with(&mut sd, name, limit)
 }
 
 /// Reads the console theme and makes it the default.
@@ -327,7 +333,8 @@ fn client_overrides() -> Option<CString> {
         b"/switch/spiked/assets/content/guac/defaultConfigs/GuacDefaultPolicy-GlobalDist.json",
         b"/switch/spiked/assets/guac/defaultConfigs/GuacDefaultPolicy-GlobalDist.json",
     ];
-    let bytes = POLICY.iter().find_map(|path| read_sd_file(path, 1024 * 1024))?;
+    let mut sd = FileSystem::open_sd_card().ok()?;
+    let bytes = POLICY.iter().find_map(|path| read_sd_file_with(&mut sd, path, 1024 * 1024))?;
     let mut policy: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
     let fields = policy.as_object_mut()?;
     fields.insert(String::from("ForceTheme"), serde_json::Value::from(""));
@@ -372,7 +379,8 @@ extern "C" fn start_library(_: u64) -> u64 {
     // Give each subsequent native entry an independent wrapper over our base
     // table so that one entry's hooks do not become the next entry's base.
     let mut env = jni::new_environment();
-    let app_params = build_init_params();
+    let loaded_settings = settings::get();
+    let app_params = build_init_params(loaded_settings.as_deref());
     APP_PARAMS.store(app_params as usize, Relaxed);
     // JNI_OnLoad registers the native interface classes and caches their
     // method IDs. Match the first two native startup steps used by the Android
@@ -509,7 +517,6 @@ extern "C" fn start_library(_: u64) -> u64 {
     if let Some(address) = android::export_symbol(
         "Java_com_roblox_engine_jni_NativeGLInterface_nativeInitClientSettings",
     ) {
-        let settings = settings::get();
         let init: extern "C" fn(
             *const jni::JNIEnv,
             jni::JClass,
@@ -522,7 +529,7 @@ extern "C" fn start_library(_: u64) -> u64 {
         init(
             env,
             1 as jni::JClass,
-            settings.as_deref().unwrap_or(c"{\"applicationSettings\":{}}").as_ptr().cast_mut().cast(),
+            loaded_settings.as_deref().unwrap_or(c"{\"applicationSettings\":{}}").as_ptr().cast_mut().cast(),
             overrides.as_deref().unwrap_or(OVERRIDES).as_ptr().cast_mut().cast(),
             c"GoogleAndroidApp".as_ptr().cast_mut().cast(),
         );
@@ -706,28 +713,33 @@ fn start(console: &mut Console, lib_sha256: &[u8; 32]) -> Result<(), String> {
     }
     let regions = elf.regions().map_err(|e| format!("regions: {e:?}"))?;
     let (mut used_after, mut used_before, mut patched, mut left) = (0, 0, 0, 0);
+    // Patch syscalls and physical counter reads in 256 KiB slices so each slice
+    // stays hot in the Tegra X1's 2 MiB L2 cache instead of streaming `.text` twice.
+    const CHUNK: usize = 0x4_0000;
     for r in regions.iter().filter(|r| r.flags & PF_X != 0) {
         let at = image_at + r.start;
         let part = &mut image[r.start as usize..(r.start + r.len) as usize];
-        let first = patch::patch(
-            part,
-            at,
-            after,
-            image_at + size as u64,
-            &mut used_after,
-            patch::entry(),
-        );
-        patched += first.done;
-        // Whatever the far island could not reach goes to the near one.
-        if first.left != 0 {
-            let second = patch::patch(part, at, before, base, &mut used_before, patch::entry());
-            patched += second.done;
-            left += second.left;
+        let mut offset = 0usize;
+        for chunk in part.chunks_mut(CHUNK) {
+            let chunk_at = at + offset as u64;
+            let first = patch::patch(
+                chunk,
+                chunk_at,
+                after,
+                image_at + size as u64,
+                &mut used_after,
+                patch::entry(),
+            );
+            patched += first.done;
+            // Whatever the far island could not reach goes to the near one.
+            if first.left != 0 {
+                let second = patch::patch(chunk, chunk_at, before, base, &mut used_before, patch::entry());
+                patched += second.done;
+                left += second.left;
+            }
+            elfload::use_physical_counter(chunk);
+            offset += chunk.len();
         }
-    }
-    for r in regions.iter().filter(|r| r.flags & PF_X != 0) {
-        let part = &mut image[r.start as usize..(r.start + r.len) as usize];
-        elfload::use_physical_counter(part);
     }
     let _ = writeln!(console, "Syscalls patched: {patched}, out of reach: {left}");
     console.update();
@@ -786,16 +798,14 @@ fn start(console: &mut Console, lib_sha256: &[u8; 32]) -> Result<(), String> {
 /// APK's `assets/content` if it was unpacked with that folder.
 fn asset_path() -> &'static core::ffi::CStr {
     let nested = c"/switch/spiked/assets/content";
-    // SAFETY: a NUL-terminated path.
-    let found = unsafe { files::sd_path(nested.as_ptr()) }.is_some_and(|p| files::exists(&p));
+    let found = files::sd_path_from_clean(nested.to_bytes()).is_some_and(|p| files::exists(&p));
     let path = if found { nested } else { c"/switch/spiked/assets" };
     let probe = if found {
         c"/switch/spiked/assets/content/configs"
     } else {
         c"/switch/spiked/assets/configs"
     };
-    // SAFETY: as above.
-    if !unsafe { files::sd_path(probe.as_ptr()) }.is_some_and(|p| files::exists(&p)) {
+    if !files::sd_path_from_clean(probe.to_bytes()).is_some_and(|p| files::exists(&p)) {
         log::line("WARNING: no configs folder under assets; unpack the APK's assets/content");
     }
     path
@@ -809,6 +819,8 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     // Faster CPU clock while loading. SAFETY: a plain applet request.
     unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_FastLoad) };
     let mut boosted = true;
+    // While a game is joined: when to give up waiting for it to load.
+    let mut join_deadline: Option<u64> = None;
     // SAFETY: libnx returns a valid static default config, which we copy.
     let mut net = unsafe { *nxrs_sys::bsdGetDefaultInitConfig() };
     // Roblox loads many assets at once. Use more BSD sessions than the
@@ -865,8 +877,10 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut console = Some(console);
     let mut frames = 0u32;
     let mut roblox_input: Option<input::RobloxInput> = None;
+    let mut input_attempted = false;
     let mut launch_buf = vec![0u8; 64 * 1024];
     let mut screen: Option<screen::Screen> = None;
+    let mut last_time_sync_ns = 0u64;
     // After a native screen closes, wait for release so the game gets no stray press.
     let mut draining = false;
     // Closing from the HOME menu must wait for the database to reach the card
@@ -874,6 +888,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     // SAFETY: a plain applet request, undone before the process ends.
     unsafe { nxrs_sys::appletLockExit() };
     ramfs::start_saver();
+    log::start_writer();
     while applet::main_loop() {
         frames += 1;
         match browser::take() {
@@ -901,9 +916,11 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             }
             None => {}
         }
+        let mut joined = false;
         let launch_len = jni::take_launch_json(&mut launch_buf);
         if launch_len > 0 {
             service_game_launch(&launch_buf[..launch_len]);
+            joined = true;
         }
         if APPBRIDGE_WINDOW_REQUESTED.swap(0, core::sync::atomic::Ordering::AcqRel) != 0 {
             // consoleExit releases the default NWindow buffers so that Vulkan
@@ -913,38 +930,40 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         }
         // Every five seconds, say where the library is.
         if frames % 300 == 0 && ON_LOAD.load(Relaxed) != 0 {
-            let status = format!(
-                "status: finished={}, constructor={}, spawned={}, pthread_create={}/{}, last syscall={}, futex sleepers={}, game_loaded={}, frames shown={}, sockets={}/{}, received={} KiB, disk={} ms, written={} KiB at {} ms",
-                FINISHED.load(Relaxed),
-                CONSTRUCTOR.load(Relaxed),
-                host::SPAWNED.load(Relaxed),
-                compat::abi::PTHREAD_CREATE_CALLS.load(Relaxed),
-                compat::abi::PTHREAD_CREATE_FAILURES.load(Relaxed),
-                syscall::LAST.load(Relaxed),
-                syscall::WAITS.load(Relaxed),
-                jni::game_loaded(),
-                vk_overlay::SWAPS.load(Relaxed),
-                network::OPEN.load(Relaxed),
-                network::PEAK.load(Relaxed),
-                network::RECEIVED.load(Relaxed) >> 10,
-                host::DISK_US.load(Relaxed) / 1000,
-                host::DISK_WRITTEN.load(Relaxed) >> 10,
-                compat::Host::monotonic_ns(&HOST) / 1_000_000
-            );
-            if let Some(console) = console.as_mut() { let _ = writeln!(console, "{status}"); }
-            // The console is gone once the game has the screen.
-            if log::VERBOSE {
-                log::line(&status);
+            if console.is_some() || log::VERBOSE {
+                let status = format!(
+                    "status: finished={}, constructor={}, spawned={}, pthread_create={}/{}, last syscall={}, futex sleepers={}, game_loaded={}, frames shown={}, sockets={}/{}, received={} KiB, disk={} ms, written={} KiB at {} ms",
+                    FINISHED.load(Relaxed),
+                    CONSTRUCTOR.load(Relaxed),
+                    host::SPAWNED.load(Relaxed),
+                    compat::abi::PTHREAD_CREATE_CALLS.load(Relaxed),
+                    compat::abi::PTHREAD_CREATE_FAILURES.load(Relaxed),
+                    syscall::LAST.load(Relaxed),
+                    syscall::WAITS.load(Relaxed),
+                    jni::game_loaded(),
+                    vk_overlay::SWAPS.load(Relaxed),
+                    network::OPEN.load(Relaxed),
+                    network::PEAK.load(Relaxed),
+                    network::RECEIVED.load(Relaxed) >> 10,
+                    slow::DISK_US.load(Relaxed) / 1000,
+                    host::DISK_WRITTEN.load(Relaxed) >> 10,
+                    compat::Host::monotonic_ns(&HOST) / 1_000_000
+                );
+                if let Some(console) = console.as_mut() { let _ = writeln!(console, "{status}"); }
+                // The console is gone once the game has the screen.
+                if log::VERBOSE {
+                    log::line(&status);
+                }
             }
-            let mut buf = [0u8; 16 * 1024];
-            let n = jni::auth_cookie(&mut buf);
-            if n != 0 && saved_cookie[..] != buf[..n] && auth::save(&buf[..n]).is_some() {
-                saved_cookie = buf[..n].to_vec();
+            let n = jni::auth_cookie(&mut cookie_buf);
+            if n != 0 && saved_cookie[..] != cookie_buf[..n] && auth::save(&cookie_buf[..n]).is_some() {
+                saved_cookie = cookie_buf[..n].to_vec();
                 log::line("auth cookie saved");
             }
         }
         pad.update();
-        if FINISHED.load(Relaxed) != 0 && roblox_input.is_none() {
+        if !input_attempted && FINISHED.load(Relaxed) != 0 {
+            input_attempted = true;
             roblox_input = input::RobloxInput::new(env);
             log::line(if roblox_input.is_some() {
                 "Roblox Switch input adapter connected"
@@ -962,6 +981,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 browser::finish();
                 if let screen::Outcome::Join(json) = outcome {
                     service_game_launch(json.as_bytes());
+                    joined = true;
                 }
             }
         } else if draining {
@@ -979,8 +999,14 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
                 keyboard::service();
             }
         }
-        if let Ok(now) = time::current_time(Clock::UserSystemClock) {
-            jni::set_process_time(now);
+        // `UserSystemClock` has 1-second resolution; polling it via `time:u` IPC
+        // twice per second avoids ~58 redundant IPCs/sec on the main loop.
+        let mono_ns = compat::Host::monotonic_ns(&HOST);
+        if last_time_sync_ns == 0 || mono_ns.saturating_sub(last_time_sync_ns) >= 500_000_000 {
+            if let Ok(now) = time::current_time(Clock::UserSystemClock) {
+                jni::set_process_time(now);
+                last_time_sync_ns = mono_ns.max(1);
+            }
         }
         // The console update waits for vsync. Once it is gone, sleep instead,
         // or this loop takes a whole core away from the engine.
@@ -989,14 +1015,25 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
             // SAFETY: sleeps the calling thread.
             None => unsafe { nxrs_sys::svcSleepThread(16_000_000) },
         }
-        if boosted && vk_overlay::SWAPS.load(Relaxed) > 0 {
-            // FastLoad lowers the GPU clock, so drop it once frames appear.
+        if joined {
+            join_deadline = Some(mono_ns + 10_000_000_000);
+            // SAFETY: a plain applet request.
+            unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_FastLoad) };
+            boosted = true;
+        }
+        let loading = match join_deadline {
+            Some(deadline) => !jni::game_loaded() && mono_ns < deadline,
+            None => vk_overlay::SWAPS.load(Relaxed) == 0,
+        };
+        if boosted && !joined && !loading {
+            // FastLoad lowers the GPU clock, so drop it once there is a game to draw.
             // SAFETY: a plain applet request.
             unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_Normal) };
             boosted = false;
         }
     }
     ramfs::save();
+    log::flush();
     // SAFETY: matches the lock above.
     unsafe { nxrs_sys::appletUnlockExit() };
     // The engine still has live threads using libnx services. Running libnx's

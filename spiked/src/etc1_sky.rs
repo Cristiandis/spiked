@@ -120,13 +120,6 @@ fn unpack_rgb565(color: u16) -> Rgb {
     }
 }
 
-fn color_distance(lhs: Rgb, rhs: Rgb) -> u32 {
-    let dr = lhs.r as i32 - rhs.r as i32;
-    let dg = lhs.g as i32 - rhs.g as i32;
-    let db = lhs.b as i32 - rhs.b as i32;
-    (dr * dr + dg * dg + db * db) as u32
-}
-
 fn read_le32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
 }
@@ -169,46 +162,68 @@ fn convert_etc1_rgb_block_to_bc1(etc1: &[u8], bc1: &mut [u8]) {
 
     let mut endpoint0 = pack_rgb565(maximum);
     let mut endpoint1 = pack_rgb565(minimum);
+    let uniform = endpoint0 == endpoint1;
     if endpoint0 < endpoint1 {
         core::mem::swap(&mut endpoint0, &mut endpoint1);
     }
-    if endpoint0 == endpoint1 {
+    let indices: u32 = if uniform {
         if endpoint0 < u16::MAX {
             endpoint0 += 1;
+            // Every pixel matches `endpoint1` (palette index 1).
+            0x5555_5555
         } else {
             endpoint1 -= 1;
+            // Every pixel matches `endpoint0` (palette index 0).
+            0
         }
-    }
-    let color0 = unpack_rgb565(endpoint0);
-    let color1 = unpack_rgb565(endpoint1);
-    let palette = [
-        color0,
-        color1,
-        Rgb {
-            r: (2 * color0.r as u16 + color1.r as u16) as u8 / 3,
-            g: (2 * color0.g as u16 + color1.g as u16) as u8 / 3,
-            b: (2 * color0.b as u16 + color1.b as u16) as u8 / 3,
-        },
-        Rgb {
-            r: (color0.r as u16 + 2 * color1.r as u16) as u8 / 3,
-            g: (color0.g as u16 + 2 * color1.g as u16) as u8 / 3,
-            b: (color0.b as u16 + 2 * color1.b as u16) as u8 / 3,
-        },
-    ];
+    } else {
+        let color0 = unpack_rgb565(endpoint0);
+        let color1 = unpack_rgb565(endpoint1);
+        let p0 = [color0.r as i32, color0.g as i32, color0.b as i32];
+        let p1 = [color1.r as i32, color1.g as i32, color1.b as i32];
+        let p2 = [
+            (2 * p0[0] + p1[0] + 1) / 3,
+            (2 * p0[1] + p1[1] + 1) / 3,
+            (2 * p0[2] + p1[2] + 1) / 3,
+        ];
+        let p3 = [
+            (p0[0] + 2 * p1[0] + 1) / 3,
+            (p0[1] + 2 * p1[1] + 1) / 3,
+            (p0[2] + 2 * p1[2] + 1) / 3,
+        ];
 
-    let mut indices: u32 = 0;
-    for pixel_index in 0..pixels.len() {
-        let mut best_distance = u32::MAX;
-        let mut best_index: u32 = 0;
-        for palette_index in 0..palette.len() {
-            let distance = color_distance(pixels[pixel_index], palette[palette_index]);
-            if distance < best_distance {
-                best_distance = distance;
-                best_index = palette_index as u32;
-            }
+        #[inline(always)]
+        fn dist(r: i32, g: i32, b: i32, c: [i32; 3]) -> i32 {
+            let dr = r - c[0];
+            let dg = g - c[1];
+            let db = b - c[2];
+            dr * dr + dg * dg + db * db
         }
-        indices |= best_index << (pixel_index * 2);
-    }
+
+        let mut acc: u32 = 0;
+        for (pixel_index, pixel) in pixels.iter().enumerate() {
+            let (r, g, b) = (pixel.r as i32, pixel.g as i32, pixel.b as i32);
+            let d0 = dist(r, g, b, p0);
+            let d1 = dist(r, g, b, p1);
+            let d2 = dist(r, g, b, p2);
+            let d3 = dist(r, g, b, p3);
+            let mut best_d = d0;
+            let mut best_i = 0u32;
+            if d1 < best_d {
+                best_d = d1;
+                best_i = 1;
+            }
+            if d2 < best_d {
+                best_d = d2;
+                best_i = 2;
+            }
+            if d3 < best_d {
+                best_i = 3;
+            }
+            acc |= best_i << (pixel_index * 2);
+        }
+        acc
+    };
 
     bc1[0] = endpoint0 as u8;
     bc1[1] = (endpoint0 >> 8) as u8;
@@ -271,11 +286,10 @@ fn transcode_ktx1_etc1(file: &mut Vec<u8>) -> bool {
         if image_size != expected_size || image_size > file.len() - offset {
             return false;
         }
-        for block in 0..image_size / 8 {
-            let src = offset + block * 8;
-            let mut converted = [0u8; 8];
-            convert_etc1_rgb_block_to_bc1(&file[src..src + 8], &mut converted);
-            file[src..src + 8].copy_from_slice(&converted);
+        for block in file[offset..offset + image_size].chunks_exact_mut(8) {
+            let mut etc1 = [0u8; 8];
+            etc1.copy_from_slice(block);
+            convert_etc1_rgb_block_to_bc1(&etc1, block);
         }
         offset += image_size;
         let padding = (4 - image_size % 4) % 4;

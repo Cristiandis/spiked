@@ -4,18 +4,30 @@ use crate::abi::{rt, set_errno};
 use crate::{EAGAIN, EBUSY, ETIMEDOUT, Host, Wait, syscall, thread};
 use core::sync::atomic::{AtomicU32, Ordering::*};
 
-const WRITER: u32 = u32::MAX;
+/// An rwlock is one word: a writer bit, a bit that says somebody may be asleep,
+/// and the number of readers. Every change is a single atomic step, and nothing
+/// touches the word after the step that frees it.
+const WRITER: u32 = 1 << 31;
+const SLEEPERS: u32 = 1 << 30;
+const READERS: u32 = SLEEPERS - 1;
 
-/// 0 free, `WRITER`, or the number of readers.
+/// Sleeps until the lock is freed. `v` is the state that was in the way.
+fn sleep_on(host: &dyn Host, word: &AtomicU32, v: u32) {
+    let marked = v | SLEEPERS;
+    if v == marked || word.compare_exchange(v, marked, Relaxed, Relaxed).is_ok() {
+        host.wait(word, marked, None);
+    }
+}
+
 pub fn read_lock(host: &dyn Host, word: &AtomicU32, block: bool) -> i32 {
     loop {
         let v = word.load(Relaxed);
-        if v == WRITER {
+        if v & WRITER != 0 {
             if !block {
                 return EBUSY;
             }
-            host.wait(word, v, None);
-        } else if word.compare_exchange(v, v + 1, Acquire, Relaxed).is_ok() {
+            sleep_on(host, word, v);
+        } else if word.compare_exchange_weak(v, v + 1, Acquire, Relaxed).is_ok() {
             return 0;
         }
     }
@@ -23,21 +35,36 @@ pub fn read_lock(host: &dyn Host, word: &AtomicU32, block: bool) -> i32 {
 
 pub fn write_lock(host: &dyn Host, word: &AtomicU32, block: bool) -> i32 {
     loop {
-        match word.compare_exchange(0, WRITER, Acquire, Relaxed) {
-            Ok(_) => return 0,
-            Err(_) if !block => return EBUSY,
-            Err(v) => {
-                host.wait(word, v, None);
+        let v = word.load(Relaxed);
+        if v & (WRITER | READERS) == 0 {
+            if word.compare_exchange_weak(v, v | WRITER, Acquire, Relaxed).is_ok() {
+                return 0;
             }
+        } else if !block {
+            return EBUSY;
+        } else {
+            sleep_on(host, word, v);
         }
     }
 }
 
 pub fn rw_unlock(host: &dyn Host, word: &AtomicU32) {
-    let last = word.load(Relaxed) == WRITER || word.fetch_sub(1, Release) == 1;
-    if last {
-        word.store(0, Release);
-        host.wake(word, u32::MAX);
+    let mut v = word.load(Relaxed);
+    loop {
+        let next = match v & (WRITER | READERS) {
+            0 => return, // Not locked.
+            WRITER | 1 => 0,
+            _ => v - 1,
+        };
+        match word.compare_exchange_weak(v, next, Release, Relaxed) {
+            Ok(_) => {
+                if next == 0 && v & SLEEPERS != 0 {
+                    host.wake(word, u32::MAX);
+                }
+                return;
+            }
+            Err(now) => v = now,
+        }
     }
 }
 
@@ -166,7 +193,7 @@ exports! {
     pthread_spin_lock(l: *const AtomicU32) -> i32 {
         // SAFETY: the caller's lock word.
         while unsafe { (*l).swap(1, Acquire) } != 0 {
-            rt().host.sleep_ns(0);
+            thread::yield_now(rt().host);
         }
         0
     }
