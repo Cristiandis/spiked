@@ -237,7 +237,7 @@ fn build_start_params(init: jni::JObject) -> jni::JObject {
     ] {
         jni::set_object_field(params, field, jni::new_utf8(value));
     }
-    jni::set_long_field_value(params, "appUserId", if jni::logged_in() { 0 } else { -1 });
+    jni::set_long_field_value(params, "appUserId", if jni::logged_in() { jni::user_id() } else { -1 });
     jni::set_long_field_value(params, "placeId", 0);
     jni::set_int_field_value(params, "membershipType", 0);
     jni::set_int_field_value(params, "width", 1280);

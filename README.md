@@ -36,7 +36,7 @@ Runs the Android Roblox client (arm64) on a Nintendo Switch with Atmosphère.
 spiked checks for a new pinned Roblox version each time it starts. If the check fails, it starts the version you already have.
 
 > [!CAUTION]
-> Installing or updating Roblox **deletes everything in `sdmc:/switch/spiked/`** except `auth-cookie.txt`, `auth-cookie.bin` and `.nro` files. This includes the `files/` folder. Back up anything you want to keep, and don't store other files there.
+> Installing or updating Roblox **deletes everything in `sdmc:/switch/spiked/`** except `auth-cookie.txt`, `auth-cookie.bin`, `files/`, `prefs` and `.nro` files. Back up anything you want to keep, and don't store other files there.
 
 A new Roblox version may also need a new `spiked.nro`.
 

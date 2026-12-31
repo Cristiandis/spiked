@@ -301,7 +301,9 @@ impl Sd {
         }
         for (name, is_dir) in found {
             let lower = name.to_ascii_lowercase();
-            if lower == "auth-cookie.txt" || lower == "auth-cookie.bin" || lower == ".staging" || (!is_dir && lower.ends_with(".nro")) {
+            if lower == "auth-cookie.txt" || lower == "auth-cookie.bin" || lower == ".staging"
+                // Roblox's own saved state, which Android also keeps across an APK update.
+                || lower == "files" || lower == "prefs" || (!is_dir && lower.ends_with(".nro")) {
                 continue;
             }
             let path = format!("{ROOT}/{name}");
