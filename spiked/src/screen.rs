@@ -171,6 +171,15 @@ fn centered(canvas: &mut impl DrawTarget, text: &str, y: i32, size: u32, color: 
 
 fn draw_link(canvas: &mut impl DrawTarget, url: &str) {
     canvas.rect(Rect::new(0, 0, WIDTH as i32, 720), DARK.background);
+    // Signed out, this is most likely the password login's web page, which
+    // cannot sign this console in from another device.
+    if !jni::logged_in() {
+        centered(canvas, "To sign in, press B and choose Quick Sign-In", 50, 30, DARK.text);
+        centered(canvas, "Password sign-in doesn't work here, and this page won't sign in this console.", 92, 20, DARK.text);
+        canvas.round_rect(close_button(), 5, DARK.button_bg, 255);
+        centered(canvas, "B  Close", 660, 22, DARK.text);
+        return;
+    }
     centered(canvas, "Open this page on another device", 50, 30, DARK.text);
     centered(canvas, "You may need to sign in to Roblox there.", 92, 20, DARK.text);
     // Version 20 holds 666 bytes at this error correction level.
