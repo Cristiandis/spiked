@@ -4,6 +4,9 @@
 
 Runs the Android Roblox client (arm64) on a Nintendo Switch with Atmosphère.
 
+> [!IMPORTANT]
+> **The only official downloads are on the [Releases page of Cristiandis/spiked](https://github.com/Cristiandis/spiked/releases).** Redistributing spiked binaries is not allowed. Any copy from somewhere else is unauthorized and could steal your Roblox login.
+
 > [!WARNING]
 > **Use spiked entirely at your own risk.**
 >
@@ -23,7 +26,7 @@ Runs the Android Roblox client (arm64) on a Nintendo Switch with Atmosphère.
 
 ## Install
 
-1. Get `spiked.nro` from this repository's Releases page, or [build it yourself](#building-from-source).
+1. Get `spiked.nro` from the [official Releases page](https://github.com/Cristiandis/spiked/releases), or [build it yourself](#building-from-source).
 2. Copy it to `sdmc:/switch/spiked/`.
 3. Open hbmenu by holding **R** while launching an installed game. Album (applet) mode does not have enough memory.
 4. Start spiked. On first launch it downloads Roblox (about 155 MB), verifies it and installs it. Keep the console charged and don't close the app while it works.
@@ -39,9 +42,9 @@ A new Roblox version may also need a new `spiked.nro`.
 
 ## Sign in
 
-To sign in, use quick sign **regular sign in does not work**, spiked encrypts it into `auth-cookie.bin` with a key unique to your console and deletes the text file.
+To sign in, use Quick Sign-In. **Regular password sign-in does not work.** spiked encrypts your session into `auth-cookie.bin` with a key unique to your console.
 
-A copy of `auth-cookie.bin` is unreadable on another device, but **other homebrew on your console can decrypt it**. Deleted files can also be recovered from an SD card. **Anyone who has your cookie can access your account.** Never share either file or include one in a bug report.
+A copy of `auth-cookie.bin` is unreadable on another device, but **other homebrew on your console can decrypt it**. Deleted files can also be recovered from an SD card. **Anyone who has your cookie can access your account.** Never share this file or include it in a bug report.
 
 Only use builds of spiked from a source you trust. A modified NRO could steal your login.
 
