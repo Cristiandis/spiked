@@ -19,8 +19,7 @@ fn try_lock() -> bool {
 /// Called by the app thread with a finished frame.
 pub fn publish(mesh: &Mesh) {
     while !try_lock() {
-        // SAFETY: sleeps the calling thread.
-        unsafe { nxrs_sys::svcSleepThread(100_000) };
+        nxrs::svc::sleep(100_000);
     }
     // SAFETY: the lock is held.
     unsafe { &mut *FRAME.0.get() }.get_or_insert_default().copy_from(mesh);

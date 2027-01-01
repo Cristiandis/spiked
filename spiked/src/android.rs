@@ -131,14 +131,11 @@ unsafe extern "C" fn pthread_getattr_np(thread: u64, out: *mut ThreadAttr) -> i3
         return 38; // ENOSYS
     }
     let local = 0u8;
-    // SAFETY: zero is valid, and both out pointers are writable.
-    let mut info: sys::MemoryInfo = unsafe { core::mem::zeroed() };
-    let mut page = 0;
-    if unsafe { sys::svcQueryMemory(&mut info, &mut page, &raw const local as u64) } != 0 {
+    let Ok(stack) = nxrs::svc::query_memory(&raw const local as u64) else {
         return 22;
-    }
+    };
     // SAFETY: the caller's attribute object.
-    unsafe { out.write(ThreadAttr::describe(info.addr, info.size)) };
+    unsafe { out.write(ThreadAttr::describe(stack.address, stack.size)) };
     0
 }
 
@@ -277,13 +274,9 @@ extern "C" fn height() -> i32 {
 extern "C" fn native_window() -> u64 {
     // SAFETY: libnx's default window exists for the life of the app.
     let window = unsafe { sys::nwindowGetDefault() };
-    let mut width = 0u32;
-    let mut height = 0u32;
-    // SAFETY: output pointers are valid.
-    unsafe { sys::nwindowGetDimensions(window, &mut width, &mut height) };
+    let (width, height) = nxrs::display::default_window_dimensions().unwrap_or((0, 0));
     if width == 0 || height == 0 {
-        // SAFETY: default window exists.
-        unsafe { sys::nwindowSetDimensions(window, WIDTH as u32, HEIGHT as u32) };
+        let _ = nxrs::display::set_default_dimensions(WIDTH as u32, HEIGHT as u32);
     }
     window as u64
 }

@@ -1,6 +1,7 @@
 //! Turns a prepared heap image into executable memory.
 use elfload::{PF_W, PF_X, Region};
 use nxrs::alloc::{format, string::String};
+use nxrs::virtmem::{AddressSpace, Reservation};
 use nxrs_sys as sys;
 
 unsafe extern "C" {
@@ -16,20 +17,16 @@ pub struct CodeMapping {
     source: *mut u8,
     pub address: u64,
     size: usize,
-    reservation: *mut sys::VirtmemReservation,
+    /// Dropped after `Drop` has unmapped the code.
+    _reservation: Reservation,
     mapped: &'static [Region],
     process: u32,
 }
 
 impl CodeMapping {
     pub fn reserve(size: usize) -> Result<Self, String> {
-        // SAFETY: these only read the homebrew loader configuration.
-        let (hinted, process) = unsafe {
-            (
-                [0x73, 0x77, 0x78].iter().all(|&n| sys::envIsSyscallHinted(n)),
-                sys::envGetOwnProcessHandle(),
-            )
-        };
+        let hinted = [0x73, 0x77, 0x78].into_iter().all(nxrs::env::is_syscall_hinted);
+        let process = nxrs::env::own_process_handle();
         if !hinted || process == 0 || process == u32::MAX {
             return Err(String::from("no code memory access; use hbmenu on Atmosphere"));
         }
@@ -38,19 +35,17 @@ impl CodeMapping {
         if source.is_null() {
             return Err(String::from("out of memory (launch in title override mode)"));
         }
-        // SAFETY: find and reserve happen under the virtmem lock.
-        let (address, reservation) = unsafe {
-            sys::virtmemLock();
-            let dst = sys::virtmemFindAslr(size, 0x1000);
-            let rv = sys::virtmemAddReservation(dst, size);
-            sys::virtmemUnlock();
-            (dst as u64, rv)
-        };
-        let this = Self { source, address, size, reservation, mapped: &[], process };
-        if address == 0 || reservation.is_null() {
+        let space = AddressSpace::lock();
+        let found = space
+            .find_aslr(size, 0x1000)
+            .and_then(|at| Some((at as u64, space.reserve(at, size)?)));
+        drop(space);
+        let Some((address, reservation)) = found else {
+            // SAFETY: allocated above and not used.
+            unsafe { free(source) };
             return Err(String::from("no address space"));
-        }
-        Ok(this)
+        };
+        Ok(Self { source, address, size, _reservation: reservation, mapped: &[], process })
     }
 
     /// The writable image. Only valid before `commit`.
@@ -113,17 +108,9 @@ impl Drop for CodeMapping {
                 )
             } == 0;
         }
-        // SAFETY: the reservation is ours, and `source` is only freed once the
-        // kernel has given it back.
-        unsafe {
-            if !self.reservation.is_null() {
-                sys::virtmemLock();
-                sys::virtmemRemoveReservation(self.reservation);
-                sys::virtmemUnlock();
-            }
-            if unmapped {
-                free(self.source);
-            }
+        if unmapped {
+            // SAFETY: the kernel has given `source` back.
+            unsafe { free(self.source) };
         }
     }
 }

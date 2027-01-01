@@ -352,7 +352,7 @@ impl Card {
                 since_pause += data.len();
                 if self.pause_ns != 0 && since_pause >= WRITE {
                     since_pause = 0;
-                    nxrs_sys::svcSleepThread(self.pause_ns as i64);
+                    nxrs::svc::sleep(self.pause_ns);
                 }
             }
             fclose(f) == 0 && complete
@@ -500,7 +500,7 @@ pub fn start_saver() {
             let mut since = None;
             loop {
                 // SAFETY: sleeps the calling thread.
-                unsafe { nxrs_sys::svcSleepThread(1_000_000_000) };
+                nxrs::svc::sleep(1_000_000_000);
                 if !DIRTY.load(Ordering::Acquire) {
                     since = None;
                     continue;

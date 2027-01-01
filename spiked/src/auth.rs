@@ -77,8 +77,7 @@ fn seal(cookie: &[u8]) -> Option<Vec<u8>> {
     body.extend_from_slice(cookie);
     body.resize(body.len().next_multiple_of(16), 0);
     let mut iv = [0u8; 16];
-    // SAFETY: `iv` is writable for its length.
-    unsafe { nxrs_sys::randomGet(iv.as_mut_ptr().cast(), iv.len() as _) };
+    nxrs::random::fill_bytes(&mut iv);
     let mut file = Vec::from(&MAGIC[..]);
     file.extend_from_slice(&iv);
     file.extend_from_slice(&run_crypt(&body, &iv)?);

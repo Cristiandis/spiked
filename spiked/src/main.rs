@@ -47,11 +47,13 @@ use core::fmt::Write;
 use elfload::{Elf, PF_R, PF_X, Region};
 use nxrs::alloc::{format, string::String, vec, vec::Vec};
 use nxrs::alloc::ffi::CString;
-use nxrs::applet;
+use nxrs::applet::{self, CpuBoostMode};
+use nxrs::bsd::Bsd;
 use nxrs::console::Console;
 use nxrs::fs::{FileSystem, OpenMode};
 use nxrs::hid::TouchScreen;
 use nxrs::pad::Pad;
+use nxrs::set::{ColorSet, SetSys};
 use nxrs::time::{self, Clock};
 
 /// Room for stubs that name missing imports.
@@ -279,17 +281,10 @@ fn read_sd_file(name: &[u8], limit: usize) -> Option<Vec<u8>> {
 
 /// Reads the console theme and makes it the default.
 fn read_system_theme() {
-    use nxrs_sys as sys;
-    // SAFETY: setsys is closed again, and `color` is a valid out pointer.
-    unsafe {
-        if sys::setsysInitialize() != 0 {
-            return;
-        }
-        let mut color: sys::ColorSetId = 0;
-        if sys::setsysGetColorSetId(&mut color) == 0 {
-            jni::set_dark_theme(color == sys::ColorSetId_ColorSetId_Dark);
-        }
-        sys::setsysExit();
+    if let Ok(Some(settings)) = SetSys::open()
+        && let Ok(color) = settings.color_set()
+    {
+        jni::set_dark_theme(color == ColorSet::Dark);
     }
 }
 
@@ -541,7 +536,7 @@ extern "C" fn start_library(_: u64) -> u64 {
     // the Android surface path use that window.
     APPBRIDGE_WINDOW_REQUESTED.store(1, core::sync::atomic::Ordering::Release);
     while APPBRIDGE_WINDOW_READY.load(core::sync::atomic::Ordering::Acquire) == 0 {
-        unsafe { nxrs_sys::svcSleepThread(1_000_000) };
+        nxrs::svc::sleep(1_000_000);
     }
     let init_symbol = "Java_com_roblox_engine_jni_NativeGLInterface_nativeAppBridgeV2InitWithParams";
     let mut app_bridge_ready = false;
@@ -816,31 +811,33 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut console = Console::new();
     log::clear();
     read_system_theme();
-    // Faster CPU clock while loading. SAFETY: a plain applet request.
-    unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_FastLoad) };
+    // Faster CPU clock while loading.
+    let _ = applet::set_cpu_boost_mode(CpuBoostMode::FastLoad);
     let mut boosted = true;
     // While a game is joined: when to give up waiting for it to load.
     let mut join_deadline: Option<u64> = None;
-    // SAFETY: libnx returns a valid static default config, which we copy.
-    let mut net = unsafe { *nxrs_sys::bsdGetDefaultInitConfig() };
+    let mut net = nxrs::bsd::Config::default();
     // Roblox loads many assets at once. Use more BSD sessions than the
     // default 8, but stay below libnx's 16-session limit and the service limit.
-    // All sockets share one pool of `sb_efficiency` times the four maximum
+    // All sockets share one pool of `buffers_per_socket` times the four maximum
     // buffer sizes. The defaults fit about 45 TCP sockets; a game join needs
     // more, so start each one smaller and make the pool bigger.
     net.tcp_tx_buf_size = 0x4000;
     net.tcp_rx_buf_size = 0x10000;
     net.tcp_tx_buf_max_size = 0x80000;
     net.tcp_rx_buf_max_size = 0x80000;
-    net.sb_efficiency = 8;
-    let rc = unsafe { nxrs_sys::bsdInitialize(&net, 12, nxrs_sys::BsdServiceType_BsdServiceType_User) };
-    if rc != 0 {
-        log::line(&format!("bsdInitialize failed: {rc:#x}; retrying with 8 sessions"));
+    net.buffers_per_socket = 8;
+    let user = nxrs_sys::BsdServiceType_BsdServiceType_User;
+    let mut bsd = Bsd::open_with_config(&net, 12, user);
+    if let Err(e) = &bsd {
+        log::line(&format!("bsdInitialize failed: {:#x}; retrying with 8 sessions", e.raw()));
         net.tcp_tx_buf_max_size = 0x40000;
         net.tcp_rx_buf_max_size = 0x40000;
-        net.sb_efficiency = 4;
-        let _ = unsafe { nxrs_sys::bsdInitialize(&net, 8, nxrs_sys::BsdServiceType_BsdServiceType_User) };
+        net.buffers_per_socket = 4;
+        bsd = Bsd::open_with_config(&net, 8, user);
     }
+    // The engine's threads use sockets until the process ends, so never close it.
+    core::mem::forget(bsd);
     if log::VERBOSE {
         jni::set_logger(log::line);
     }
@@ -885,8 +882,7 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
     let mut draining = false;
     // Closing from the HOME menu must wait for the database to reach the card
     // (15 seconds at most).
-    // SAFETY: a plain applet request, undone before the process ends.
-    unsafe { nxrs_sys::appletLockExit() };
+    let _ = applet::lock_exit();
     ramfs::start_saver();
     log::start_writer();
     while applet::main_loop() {
@@ -1012,13 +1008,11 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         // or this loop takes a whole core away from the engine.
         match console.as_mut() {
             Some(console) => console.update(),
-            // SAFETY: sleeps the calling thread.
-            None => unsafe { nxrs_sys::svcSleepThread(16_000_000) },
+            None => nxrs::svc::sleep(16_000_000),
         }
         if joined {
             join_deadline = Some(mono_ns + 10_000_000_000);
-            // SAFETY: a plain applet request.
-            unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_FastLoad) };
+            let _ = applet::set_cpu_boost_mode(CpuBoostMode::FastLoad);
             boosted = true;
         }
         let loading = match join_deadline {
@@ -1027,18 +1021,15 @@ pub extern "C" fn main(_argc: i32, _argv: *const *const u8) -> i32 {
         };
         if boosted && !joined && !loading {
             // FastLoad lowers the GPU clock, so drop it once there is a game to draw.
-            // SAFETY: a plain applet request.
-            unsafe { nxrs_sys::appletSetCpuBoostMode(nxrs_sys::ApmCpuBoostMode_ApmCpuBoostMode_Normal) };
+            let _ = applet::set_cpu_boost_mode(CpuBoostMode::Normal);
             boosted = false;
         }
     }
     ramfs::save();
     log::flush();
-    // SAFETY: matches the lock above.
-    unsafe { nxrs_sys::appletUnlockExit() };
+    let _ = applet::unlock_exit();
     // The engine still has live threads using libnx services. Running libnx's
     // normal exit cleanup (and the manual appletExit) produced a 2345-0011
     // (BadInput) fatal report, so end the process directly instead.
-    // SAFETY: terminates this process; it does not return.
-    unsafe { nxrs_sys::svcExitProcess() }
+    nxrs::svc::exit_process()
 }

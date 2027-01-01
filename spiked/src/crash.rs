@@ -73,8 +73,7 @@ pub fn guarded_appbridge_call(env: *const *const usize, class: *mut core::ffi::c
     // guard records whether an exception occurred during this call; libnx's
     // exception callback runs after the kernel exception return and cannot
     // safely resume this frame.
-    let mut thread_id = 0u64;
-    unsafe { sys::svcGetThreadId(&mut thread_id, sys::CUR_THREAD_HANDLE); }
+    let thread_id = nxrs::thread::current().id().unwrap_or(0);
     APPBRIDGE_RECOVERY_THREAD.store(thread_id as usize, Release);
     let result = unsafe { roblox_appbridge_guarded_call(env, class, params, function as usize) };
     result == 0
@@ -103,10 +102,7 @@ impl Write for Out {
 }
 
 pub fn readable(address: u64) -> bool {
-    // SAFETY: zero is valid and both out pointers are writable.
-    let mut info: sys::MemoryInfo = unsafe { core::mem::zeroed() };
-    let mut page = 0;
-    unsafe { sys::svcQueryMemory(&mut info, &mut page, address) == 0 && info.perm & 1 != 0 }
+    nxrs::svc::query_memory(address).is_ok_and(|region| region.readable)
 }
 
 /// `+offset (nearest export + distance)` for addresses inside the library.
@@ -129,8 +125,7 @@ pub extern "C" fn __libnx_exception_handler(dump: *const sys::ThreadExceptionDum
     // would be a second, invalid return and would hide the original fault.
     let saved_sp = APPBRIDGE_RECOVERY_SP.load(Acquire) as u64;
     let guarded_thread = APPBRIDGE_RECOVERY_THREAD.load(Acquire) as u64;
-    let mut exception_thread = 0u64;
-    unsafe { sys::svcGetThreadId(&mut exception_thread, sys::CUR_THREAD_HANDLE); }
+    let exception_thread = nxrs::thread::current().id().unwrap_or(0);
     let (fault_sp, recovery_active) = unsafe {
         (
             (*dump).sp.x,

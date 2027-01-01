@@ -118,7 +118,7 @@ fn render(out: &mut [i16; FRAMES * 2]) {
 fn audio_worker() {
     let Ok(Some(output)) = AudioOut::open() else { return; };
     if output.start().is_err() { return; }
-    unsafe { nxrs_sys::svcSetThreadPriority(0xFFFF_8000, 0x2B) };
+    let _ = nxrs::thread::current().set_priority(0x2B);
     let mut records: [nxrs_sys::AudioOutBuffer; BUFFERS] = unsafe { core::mem::zeroed() };
     for (index, record) in records.iter_mut().enumerate() {
         let samples = unsafe { &mut (*core::ptr::addr_of_mut!(SWITCH_PCM))[index].0 };
@@ -132,7 +132,7 @@ fn audio_worker() {
         let mut released = core::ptr::null_mut();
         let mut count = 0;
         if unsafe { nxrs_sys::audoutWaitPlayFinish(&mut released, &mut count, u64::MAX) } != 0 {
-            unsafe { nxrs_sys::svcSleepThread(2_000_000) };
+            nxrs::svc::sleep(2_000_000);
             continue;
         }
         while count > 0 && !released.is_null() {
@@ -202,8 +202,8 @@ unsafe extern "C" fn get_state(stream: *mut Stream) -> i32 { if unsafe { stream.
 fn _started_state() -> i32 { 4 }
 fn _stopped_state() -> i32 { 10 }
 unsafe extern "C" fn get_xruns(_stream: *mut Stream) -> i32 { 0 }
-unsafe extern "C" fn wait_state(stream: *mut Stream, _input: i32, _next: *mut i32, timeout: i64) -> i32 { if timeout > 0 { unsafe { nxrs_sys::svcSleepThread(timeout.min(10_000_000)) }; } unsafe { get_state(stream) } }
-unsafe extern "C" fn stream_read(_stream: *mut Stream, _data: *mut c_void, _frames: i32, timeout: i64) -> i32 { if timeout > 0 { unsafe { nxrs_sys::svcSleepThread(timeout.min(10_000_000)) }; } AAUDIO_ERROR_INVALID_STATE }
+unsafe extern "C" fn wait_state(stream: *mut Stream, _input: i32, _next: *mut i32, timeout: i64) -> i32 { if timeout > 0 { nxrs::svc::sleep(timeout.min(10_000_000) as u64); } unsafe { get_state(stream) } }
+unsafe extern "C" fn stream_read(_stream: *mut Stream, _data: *mut c_void, _frames: i32, timeout: i64) -> i32 { if timeout > 0 { nxrs::svc::sleep(timeout.min(10_000_000) as u64); } AAUDIO_ERROR_INVALID_STATE }
 unsafe extern "C" fn set_buffer_size(_stream: *mut Stream, requested: i32) -> i32 { requested.clamp(256, 4096) }
 
 pub fn resolve(name: &str) -> Option<u64> {

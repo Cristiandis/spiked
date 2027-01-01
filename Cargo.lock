@@ -213,18 +213,18 @@ dependencies = [
 
 [[package]]
 name = "nxrs"
-version = "1.0.1"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c45ccbb13c5cee6a4242030535043563568fe68e716a950572a869002d44bf8c"
+checksum = "03561eee75fda02121f691176feb3d6e7f260019c463a956f9d3d0d77963dd7b"
 dependencies = [
  "nxrs-sys",
 ]
 
 [[package]]
 name = "nxrs-gui"
-version = "2.2.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb22fd0e6ceb46c7979c03777e34800375ae569c2c40fa0a8d56619f81d333c7"
+checksum = "4bb7c8178cae25874b4441fe3a321a2c3e6555fa7ef961de34f1dc387494792a"
 dependencies = [
  "ab_glyph",
  "nxrs",
@@ -232,9 +232,9 @@ dependencies = [
 
 [[package]]
 name = "nxrs-sys"
-version = "1.0.1"
+version = "1.0.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "69226f39c3cbe2bb0bc7ec8d5a20bfd5e695032e5ef1f994e2aa55cf9d3f6e8b"
+checksum = "a8c5fc623a5a84d11618513c20bde13608bd6bac4ccedb5faf678301a8e8804f"
 dependencies = [
  "bindgen",
  "nxrs-sys-build",
@@ -378,7 +378,7 @@ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
 
 [[package]]
 name = "spiked"
-version = "1.5.0"
+version = "1.5.1"
 dependencies = [
  "compat",
  "ed25519-compact",

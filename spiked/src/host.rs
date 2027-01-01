@@ -4,6 +4,7 @@ use core::arch::asm;
 use core::ffi::c_void;
 use core::sync::atomic::{AtomicBool, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering::*};
 use nxrs::alloc::{boxed::Box, vec::Vec};
+use nxrs::futex::{self, WaitResult};
 use nxrs_sys as sys;
 
 unsafe extern "C" {
@@ -307,7 +308,7 @@ impl Switch {
     /// started, each paused just long enough to read them.
     pub fn sample_threads(&self, main_thread: sys::Handle) -> Vec<(sys::Handle, u64, sys::ThreadContext)> {
         // SAFETY: only reads the loader configuration.
-        if !unsafe { sys::envIsSyscallHinted(0x32) && sys::envIsSyscallHinted(0x33) } {
+        if !(nxrs::env::is_syscall_hinted(0x32) && nxrs::env::is_syscall_hinted(0x33)) {
             return Vec::new();
         }
         let mut handles = Vec::with_capacity(512);
@@ -359,41 +360,22 @@ impl Switch {
 
 impl Host for Switch {
     fn wait(&self, addr: &AtomicU32, expected: u32, ns: Option<u64>) -> Wait {
-        let ns = ns.map_or(-1, |n| n.min(i64::MAX as u64) as i64);
-        // SAFETY: a live, aligned word.
-        let rc = unsafe {
-            sys::svcWaitForAddress(
-                addr.as_ptr().cast(),
-                sys::ArbitrationType_ArbitrationType_WaitIfEqual,
-                i64::from(expected as i32),
-                ns,
-            )
-        };
-        match rc {
-            0 => Wait::Woken,
-            0xEA01 => Wait::TimedOut,
-            _ => Wait::Mismatch,
+        match futex::wait(addr, expected, ns.unwrap_or(u64::MAX)) {
+            Ok(WaitResult::Woken) => Wait::Woken,
+            Ok(WaitResult::TimedOut) => Wait::TimedOut,
+            Ok(WaitResult::ValueChanged) | Err(_) => Wait::Mismatch,
         }
     }
 
     fn wake(&self, addr: &AtomicU32, count: u32) {
-        let count = i32::try_from(count).unwrap_or(-1);
-        // SAFETY: a live, aligned word.
-        unsafe {
-            sys::svcSignalToAddress(
-                addr.as_ptr().cast(),
-                sys::SignalType_SignalType_Signal,
-                0,
-                count,
-            )
-        };
+        let _ = futex::wake(addr, count);
     }
 
     fn monotonic_ns(&self) -> u64 {
-        // The system counter runs at 19.2 MHz.
-        // SAFETY: reads a counter.
+        // The system counter runs at 19.2 MHz. This reads the register, which is much
+        // faster than asking the kernel for the same number.
+        let ticks = nxrs::arm::system_tick();
         // 64 bits last for decades here; 128-bit division is far slower.
-        let ticks = unsafe { sys::svcGetSystemTick() };
         ticks * 625 / 12
     }
 
@@ -405,8 +387,7 @@ impl Host for Switch {
     }
 
     fn sleep_ns(&self, ns: u64) {
-        // SAFETY: no preconditions.
-        unsafe { sys::svcSleepThread(ns.min(i64::MAX as u64) as i64) };
+        nxrs::svc::sleep(ns);
     }
 
     fn thread_pointer(&self) -> u64 {
@@ -480,8 +461,7 @@ impl Host for Switch {
         const RAISE: bool = true;
         let raised = RAISE && nice < 0;
         let priority = if raised { 0x3A } else { 0x3B };
-        // SAFETY: changes the calling thread.
-        let result = unsafe { sys::svcSetThreadPriority(sys::CUR_THREAD_HANDLE, priority) };
+        let result = nxrs::thread::current().set_priority(priority).map_or_else(|e| e.raw(), |()| 0);
         if result == 0 {
             compat::thread::set_raised(self, raised);
         }
@@ -489,8 +469,7 @@ impl Host for Switch {
     }
 
     fn random(&self, out: &mut [u8]) {
-        // SAFETY: a writable slice.
-        unsafe { sys::randomGet(out.as_mut_ptr().cast(), out.len() as _) };
+        nxrs::random::fill_bytes(out);
     }
 
     fn terminate(&self, why: &str) -> ! {

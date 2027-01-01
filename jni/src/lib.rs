@@ -718,6 +718,11 @@ fn call_object_method(_env: JNIEnv, object: JObject, method: JMethodID) -> JObje
         log(&alloc::format!("CallObjectMethod {name} -> en_us"));
         return new_utf8(c"en_us");
     }
+    // The public addresses of this device's own network interfaces. Behind a router
+    // there are none. Roblox does not check for null here and would crash.
+    if name == "getPublicIPv4Addresseses" {
+        return new_utf8(c"");
+    }
     if name == "getDeviceStaticParams" {
         log("CallObjectMethod getDeviceStaticParams -> Nintendo Switch");
         return make_device_static_params();
@@ -1149,12 +1154,12 @@ extern "C" fn get_string_utf_chars(
     _string: JString,
     _is_copy: *mut JBoolean,
 ) -> *const u8 {
-    if _string.is_null() {
-        return core::ptr::null();
-    }
     if !_is_copy.is_null() {
         unsafe { _is_copy.write(0) };
     }
+    // Roblox passes the result of a method on without checking it, and a method we
+    // do not know returns null. An empty string keeps that from crashing.
+    //
     // JNI objects from unimplemented constructors use small sentinel handles.
     // Treat those as an empty string instead of dereferencing them.
     if (_string as usize) < 0x1_0000 || synthetic_handle(_string as usize) {
@@ -1315,6 +1320,21 @@ mod tests {
         assert_eq!(get_array_length(core::ptr::null(), array), 5);
         let data = get_byte_array_elements(core::ptr::null(), array, core::ptr::null_mut());
         assert_eq!(unsafe { core::slice::from_raw_parts(data, 5) }, b"hello");
+    }
+
+    /// Roblox runs `strlen` on both of these without checking for null.
+    #[test]
+    fn missing_strings_are_empty() {
+        create_java_vm();
+        let env = core::ptr::null();
+        let chars = |string| unsafe {
+            core::ffi::CStr::from_ptr(get_string_utf_chars(env, string, core::ptr::null_mut()).cast())
+        };
+        assert_eq!(chars(core::ptr::null_mut()), c"");
+        let method = c"getPublicIPv4Addresseses".as_ptr().cast_mut().cast();
+        let addresses = call_object_method(env, core::ptr::null_mut(), method) as JString;
+        assert!(!addresses.is_null());
+        assert_eq!(chars(addresses), c"");
     }
 
     #[test]

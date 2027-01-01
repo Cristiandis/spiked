@@ -4,8 +4,8 @@ use ed25519_compact::{PublicKey, Signature};
 use nxrs::alloc::{collections::BTreeSet, format, string::String, vec, vec::Vec};
 use nxrs::applet;
 use nxrs::console::Console;
+use nxrs::crypto::Sha256;
 use nxrs::fs::{DirEntry, File, FileSystem, OpenMode};
-use nxrs_sys as sys;
 use serde::Deserialize;
 
 use crate::{log, servers, zip};
@@ -131,9 +131,9 @@ pub fn run(console: &mut Console) -> Result<Installed, String> {
         (Err(why), None) => return Err(format!("Roblox is not installed and the update check failed: {why}")),
     };
     say(console, &format!("Updating Roblox to {} ({})", next.lock.version_name, next.lock.version_code));
-    unsafe { sys::appletSetMediaPlaybackState(true) };
+    let _ = applet::set_media_playback_state(true);
     let result = install(console, &mut sd, &next);
-    unsafe { sys::appletSetMediaPlaybackState(false) };
+    let _ = applet::set_media_playback_state(false);
     match result {
         Ok(()) => ready(&next),
         Err(why) => match installed(&mut sd) {
@@ -189,26 +189,6 @@ impl<'a> Bar<'a> {
 
     fn finish(self) {
         let _ = writeln!(self.console);
-    }
-}
-
-struct Sha(sys::Sha256Context);
-
-impl Sha {
-    fn new() -> Self {
-        let mut context = unsafe { core::mem::zeroed() };
-        unsafe { sys::sha256ContextCreate(&mut context) };
-        Self(context)
-    }
-
-    fn update(&mut self, data: &[u8]) {
-        unsafe { sys::sha256ContextUpdate(&mut self.0, data.as_ptr().cast(), data.len()) };
-    }
-
-    fn finish(mut self) -> [u8; 32] {
-        let mut hash = [0u8; 32];
-        unsafe { sys::sha256ContextGetHash(&mut self.0, hash.as_mut_ptr().cast()) };
-        hash
     }
 }
 
@@ -344,7 +324,7 @@ fn staged(sd: &mut Sd, path: &str, archive: &Archive) -> bool {
     if zip::Source::len(&mut file) != Ok(archive.size) {
         return false;
     }
-    let mut hash = Sha::new();
+    let mut hash = Sha256::new();
     let mut buffer = vec![0; BUFFER];
     let mut at = 0;
     while at < archive.size {
@@ -355,12 +335,12 @@ fn staged(sd: &mut Sd, path: &str, archive: &Archive) -> bool {
         hash.update(&buffer[..n]);
         at += n as u64;
     }
-    Some(hash.finish()) == hex(&archive.sha256)
+    Some(hash.finalize()) == hex(&archive.sha256)
 }
 
 fn download(sd: &mut Sd, url: &str, path: &str, archive: &Archive, bar: &mut Bar) -> Result<(), String> {
     let mut file = sd.create(path, archive.size)?;
-    let mut hash = Sha::new();
+    let mut hash = Sha256::new();
     let mut buffer = Vec::with_capacity(BUFFER);
     let mut at = 0u64;
     let mut flush = |buffer: &mut Vec<u8>, at: &mut u64| {
@@ -382,7 +362,7 @@ fn download(sd: &mut Sd, url: &str, path: &str, archive: &Archive, bar: &mut Bar
     })?;
     flush(&mut buffer, &mut at)?;
     file.flush().map_err(|e| format!("flush: {e:?}"))?;
-    if at != archive.size || Some(hash.finish()) != hex(&archive.sha256) {
+    if at != archive.size || Some(hash.finalize()) != hex(&archive.sha256) {
         return Err(format!("{} failed verification", archive.name));
     }
     Ok(())
@@ -423,14 +403,14 @@ fn install(console: &mut Console, sd: &mut Sd, next: &Signed) -> Result<(), Stri
     let mut hash = None;
     for (file, entries) in &mut apks {
         if let Some(entry) = entries.iter().find(|e| e.name == "lib/arm64-v8a/libroblox.so") {
-            let mut sha = Sha::new();
+            let mut sha = Sha256::new();
             let mut bar = Bar::new(console, "Verifying", entry.size);
             zip::extract(file, entry, |part| {
                 sha.update(part);
                 bar.add(part.len())
             })?;
             bar.finish();
-            hash = Some(sha.finish());
+            hash = Some(sha.finalize());
         }
     }
     if hash.is_none() || hash != hex(&lock.lib_sha256) {

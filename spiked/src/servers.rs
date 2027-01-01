@@ -142,7 +142,7 @@ fn worker() {
                     }
                 }
                 // SAFETY: sleeps the calling thread.
-                None => unsafe { sys::svcSleepThread(16_000_000) },
+                None => nxrs::svc::sleep(16_000_000),
             },
         }
     }
@@ -177,7 +177,7 @@ fn send_avatar(token: &str, image: &Image) {
             break;
         }
         // SAFETY: sleeps the calling thread.
-        unsafe { sys::svcSleepThread(4_000_000) };
+        nxrs::svc::sleep(4_000_000);
     }
 }
 
